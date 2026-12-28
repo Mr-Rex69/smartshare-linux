@@ -1,0 +1,3 @@
+[build]
+# Keep local builds responsive on low-RAM hosts (~6 GiB RAM, 4 threads).
+jobs = 2
