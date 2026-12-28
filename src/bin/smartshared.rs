@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use smartshare_core::{NodeConfig, NodeEvent, QuickShareDiscovery, SmartShareNode};
@@ -72,6 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dbus_service = SmartShareDbusService {
         node: node.clone(),
         quickshare,
+        forwards: Arc::new(Mutex::new(HashMap::new())),
     };
     let _dbus_conn = connection::Builder::session()?
         .name(DBUS_NAME)?
