@@ -1,5 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use smartshare_core::{ClipboardPayload, MediaAction, PairingUri, QuickShareDiscovery, SmartShareNode};
@@ -25,6 +27,7 @@ pub struct SmartShareDbusService {
     pub node: SmartShareNode,
     pub quickshare: Option<QuickShareDiscovery>,
     pub forwards: ForwardMap,
+    pub prefer_usb: Arc<AtomicBool>,
 }
 
 #[interface(name = "org.smartshare.Daemon1")]
@@ -190,8 +193,17 @@ impl SmartShareDbusService {
         width: u32,
         height: u32,
     ) -> fdo::Result<String> {
-        self.launch_remote_app_ex(device_id, package_name, width, height, 4, 30, 120, 50, true, false)
+        self.launch_remote_app_ex(device_id, package_name, width, height, 4, 30, 60, 0, true, false)
             .await
+    }
+
+    async fn get_prefer_usb(&self) -> fdo::Result<bool> {
+        Ok(self.prefer_usb.load(Ordering::Relaxed))
+    }
+
+    async fn set_prefer_usb(&self, enabled: bool) -> fdo::Result<()> {
+        self.prefer_usb.store(enabled, Ordering::Relaxed);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -223,6 +235,7 @@ impl SmartShareDbusService {
             video_buffer_ms,
             no_decorations,
             desktop_mode,
+            prefer_usb: self.prefer_usb.load(Ordering::Relaxed),
         };
         let (session_id, addr) = launch_app_stream_viewer(self.node.clone(), device_id, cfg)
             .await

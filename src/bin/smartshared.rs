@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use clap::Parser;
@@ -75,6 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         node: node.clone(),
         quickshare,
         forwards: Arc::new(Mutex::new(HashMap::new())),
+        prefer_usb: Arc::new(AtomicBool::new(true)),
     };
     let _dbus_conn = connection::Builder::session()?
         .name(DBUS_NAME)?

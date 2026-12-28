@@ -1,0 +1,845 @@
+#!/usr/bin/env python3
+"""Native GTK4 + Libadwaita desktop GUI for SmartShare (org.smartshare.Daemon1)."""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "org.smartshare.Desktop"
+DBUS_NAME = "org.smartshare.Daemon1"
+DBUS_PATH = "/org/smartshare/Daemon1"
+DBUS_IFACE = "org.smartshare.Daemon1"
+
+STREAM_PRESETS = [
+    ("Smooth 2.4 GHz (540p, 2M, 30fps, 0ms buf)", 540, 960, 2, 30, 60, 0),
+    ("Low-Latency HD (720p, 3M, 30fps, 0ms buf)", 720, 1280, 3, 30, 60, 0),
+    ("Smooth 60fps (720p, 5M, 60fps, 0ms buf)", 720, 1280, 5, 60, 50, 0),
+    ("Crisp Fullscreen (1080p, 6M, 60fps, 0ms buf)", 1080, 1920, 6, 60, 50, 0),
+]
+
+
+def esc(text: str) -> str:
+    return GLib.markup_escape_text(text or "", -1)
+
+
+def parse_dense1x2_qr(cli_output: str):
+    """Parse smartshare-cli pair-qr output -> (uri, rows_bool_matrix)."""
+    lines = cli_output.splitlines()
+    uri = ""
+    art_lines = []
+    for line in lines:
+        s = line.strip()
+        if not uri and s.startswith("smartshare://"):
+            uri = s
+            continue
+        if uri and any(ch in line for ch in ("█", "▀", "▄")):
+            art_lines.append(line.rstrip("\n"))
+
+    if not art_lines:
+        return uri, []
+
+    width = max(len(l) for l in art_lines)
+    matrix = []
+    # Reverse Dense1x2 polarity set in smartshare-cli:
+    # '█'=(Light,Light), '▀'=(Light,Dark), '▄'=(Dark,Light), ' '=(Dark,Dark)
+    for line in art_lines:
+        padded = line.ljust(width, "█")
+        top_row = []
+        bot_row = []
+        for ch in padded:
+            if ch == " ":
+                top_row.append(True)
+                bot_row.append(True)
+            elif ch == "▀":
+                top_row.append(False)
+                bot_row.append(True)
+            elif ch == "▄":
+                top_row.append(True)
+                bot_row.append(False)
+            else:
+                top_row.append(False)
+                bot_row.append(False)
+        matrix.append(top_row)
+        matrix.append(bot_row)
+
+    return uri, matrix
+
+
+class DaemonClient:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proxy = None
+
+    def _get_proxy(self):
+        with self._lock:
+            if self._proxy is None:
+                self._proxy = Gio.DBusProxy.new_for_bus_sync(
+                    Gio.BusType.SESSION,
+                    Gio.DBusProxyFlags.NONE,
+                    None,
+                    DBUS_NAME,
+                    DBUS_PATH,
+                    DBUS_IFACE,
+                    None,
+                )
+            return self._proxy
+
+    def reset(self):
+        with self._lock:
+            self._proxy = None
+
+    def call(self, method: str, sig: str = "", args=()):
+        proxy = self._get_proxy()
+        variant = GLib.Variant(f"({sig})", args) if sig else None
+        res = proxy.call_sync(
+            method,
+            variant,
+            Gio.DBusCallFlags.NONE,
+            15000,
+            None,
+        )
+        unpacked = res.unpack()
+        if not unpacked:
+            return None
+        if len(unpacked) == 1:
+            return unpacked[0]
+        return unpacked
+
+
+class SmartShareWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application):
+        super().__init__(application=app, title="SmartShare")
+        self.set_default_size(680, 620)
+        self.client = DaemonClient()
+        self.paired_devices = []
+        self.remote_apps = []
+        self._ring_state = {}
+
+        self.toast_overlay = Adw.ToastOverlay()
+        self.set_content(self.toast_overlay)
+
+        toolbar = Adw.ToolbarView()
+        self.toast_overlay.set_child(toolbar)
+
+        self.stack = Adw.ViewStack()
+
+        header = Adw.HeaderBar()
+        switcher = Adw.ViewSwitcher(
+            stack=self.stack,
+            policy=Adw.ViewSwitcherPolicy.WIDE,
+        )
+        header.set_title_widget(switcher)
+
+        refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh")
+        refresh_btn.connect("clicked", lambda *_: self.refresh_all())
+        header.pack_end(refresh_btn)
+
+        toolbar.add_top_bar(header)
+
+        main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.daemon_banner = Adw.Banner(
+            title="SmartShare background daemon is not running",
+            button_label="Start Daemon",
+            revealed=False,
+        )
+        self.daemon_banner.connect("button-clicked", self._on_start_daemon)
+        main_box.append(self.daemon_banner)
+
+        self.stack.set_vexpand(True)
+        main_box.append(self.stack)
+        toolbar.set_content(main_box)
+
+        self._build_apps_page()
+        self._build_share_page()
+        self._build_settings_page()
+
+        self.refresh_all()
+
+    def toast(self, msg: str):
+        self.toast_overlay.add_toast(Adw.Toast.new(msg))
+
+    def run_async(self, fn, on_done=None, on_err=None):
+        def worker():
+            try:
+                val = fn()
+            except Exception as exc:
+                GLib.idle_add(lambda e=exc: self._handle_err(e, on_err))
+            else:
+                if on_done is not None:
+                    GLib.idle_add(lambda v=val: on_done(v))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_err(self, exc, on_err):
+        msg = str(exc)
+        if "NameHasNoOwner" in msg or "ServiceUnknown" in msg:
+            self.client.reset()
+            self.daemon_banner.set_revealed(True)
+        if on_err is not None:
+            on_err(msg)
+        else:
+            self.toast(f"Error: {msg}")
+        return False
+
+    # ------------------------------------------------------------------ Apps Page
+    def _build_apps_page(self):
+        page = Adw.PreferencesPage()
+        self.stack.add_titled_with_icon(
+            page, "apps", "Apps", "view-app-grid-symbolic"
+        )
+
+        ctrl_group = Adw.PreferencesGroup(
+            title="Stream Phone Apps",
+            description="Open Android apps in desktop windows or mirror full screen",
+        )
+        page.add(ctrl_group)
+
+        self.app_device_model = Gtk.StringList()
+        self.app_device_row = Adw.ComboRow(
+            title="Target Device", model=self.app_device_model
+        )
+        self.app_device_row.connect("notify::selected", lambda *_: self.load_remote_apps())
+        ctrl_group.add(self.app_device_row)
+
+        preset_model = Gtk.StringList()
+        for label, *_ in STREAM_PRESETS:
+            preset_model.append(label)
+        self.preset_row = Adw.ComboRow(title="Stream Profile", model=preset_model)
+        self.preset_row.set_selected(0)
+        ctrl_group.add(self.preset_row)
+
+        self.no_decor_row = Adw.SwitchRow(
+            title="Clean App Window",
+            subtitle="Hide virtual display navigation bar and extra chrome",
+            active=True,
+        )
+        ctrl_group.add(self.no_decor_row)
+
+        self.desktop_mode_row = Adw.SwitchRow(
+            title="Desktop Mode Windowing",
+            subtitle="Request Android desktop/freeform display behavior",
+            active=False,
+        )
+        ctrl_group.add(self.desktop_mode_row)
+
+        self.prefer_usb_row = Adw.SwitchRow(
+            title="Use USB Cable When Connected",
+            subtitle="Ultra-low latency USB stream when phone is plugged in; auto Wi-Fi otherwise",
+            active=True,
+        )
+        self.prefer_usb_row.connect("notify::active", self._on_prefer_usb_toggled)
+        ctrl_group.add(self.prefer_usb_row)
+
+        action_box = Gtk.Box(spacing=8, margin_top=6, margin_bottom=6)
+        mirror_btn = Gtk.Button(label="Mirror Full Screen")
+        mirror_btn.add_css_class("suggested-action")
+        mirror_btn.connect("clicked", lambda *_: self._launch_app(""))
+        reload_apps_btn = Gtk.Button(label="Reload App List")
+        reload_apps_btn.connect("clicked", lambda *_: self.load_remote_apps())
+        action_box.append(mirror_btn)
+        action_box.append(reload_apps_btn)
+
+        actions_row = Adw.PreferencesRow(child=action_box)
+        ctrl_group.add(actions_row)
+
+        apps_group = Adw.PreferencesGroup(title="Installed Android Apps")
+        page.add(apps_group)
+
+        self.app_search = Gtk.SearchEntry(
+            placeholder_text="Search phone apps (e.g. Nuvio, Gallery, WhatsApp)...",
+            margin_bottom=8,
+        )
+        self.app_search.connect("search-changed", lambda *_: self._render_apps_list())
+        apps_group.add(self.app_search)
+
+        self.apps_listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.apps_listbox.add_css_class("boxed-list")
+        apps_group.add(self.apps_listbox)
+
+    def _on_prefer_usb_toggled(self, row, _pspec):
+        enabled = row.get_active()
+        self.run_async(
+            lambda: self.client.call("SetPreferUsb", "b", (enabled,)),
+            lambda _r: None,
+            lambda _e: None,
+        )
+
+    def _selected_device(self):
+        idx = self.app_device_row.get_selected()
+        if idx == Gtk.INVALID_LIST_POSITION or idx >= len(self.paired_devices):
+            return self.paired_devices[0] if self.paired_devices else None
+        return self.paired_devices[idx]
+
+    def load_remote_apps(self):
+        dev = self._selected_device()
+        if not dev:
+            self.remote_apps = []
+            self._render_apps_list()
+            return
+        dev_id = dev["device_id"]
+
+        def fetch():
+            raw = self.client.call("ListRemoteApps", "s", (dev_id,))
+            return json.loads(raw or "[]")
+
+        def done(apps):
+            self.remote_apps = sorted(
+                apps, key=lambda a: (a.get("label") or a.get("package_name") or "").lower()
+            )
+            self._render_apps_list()
+
+        self.run_async(fetch, done, lambda _e: self._render_apps_list())
+
+    def _render_apps_list(self):
+        while child := self.apps_listbox.get_first_child():
+            self.apps_listbox.remove(child)
+
+        query = self.app_search.get_text().strip().lower()
+        items = [
+            a
+            for a in self.remote_apps
+            if not query
+            or query in (a.get("label") or "").lower()
+            or query in (a.get("package_name") or "").lower()
+        ]
+        if not items:
+            row = Adw.ActionRow(
+                title="No apps loaded yet"
+                if not self.remote_apps
+                else "No matching apps",
+                subtitle="Connect your phone and click Reload App List"
+                if not self.remote_apps
+                else "Try another search term",
+            )
+            self.apps_listbox.append(row)
+            return
+
+        for entry in items[:120]:
+            label = entry.get("label") or entry.get("package_name")
+            pkg = entry.get("package_name", "")
+            row = Adw.ActionRow(title=esc(label), subtitle=esc(pkg))
+            btn = Gtk.Button(label="Launch", valign=Gtk.Align.CENTER)
+            btn.connect("clicked", lambda _b, p=pkg: self._launch_app(p))
+            row.add_suffix(btn)
+            row.set_activatable_widget(btn)
+            self.apps_listbox.append(row)
+
+    def _launch_app(self, pkg: str):
+        dev = self._selected_device()
+        if not dev:
+            self.toast("No paired device selected")
+            return
+        dev_id = dev["device_id"]
+        idx = self.preset_row.get_selected()
+        if idx == Gtk.INVALID_LIST_POSITION or idx >= len(STREAM_PRESETS):
+            idx = 0
+        _, w, h, bitrate, fps, abuf, vbuf = STREAM_PRESETS[idx]
+        if not pkg:
+            # Mirror full phone portrait proportions if Mirror Screen clicked
+            h = max(h, 1600)
+        no_decor = self.no_decor_row.get_active()
+        desktop = self.desktop_mode_row.get_active()
+        title = pkg if pkg else "Phone Screen"
+        self.toast(f"Launching {title}...")
+
+        self.run_async(
+            lambda: self.client.call(
+                "LaunchRemoteAppEx",
+                "ssuuuuuubb",
+                (dev_id, pkg, w, h, bitrate, fps, abuf, vbuf, no_decor, desktop),
+            ),
+            lambda _r: self.toast(f"Streaming {title}"),
+        )
+
+    # ------------------------------------------------------------------ Share & Pair Page
+    def _build_share_page(self):
+        page = Adw.PreferencesPage()
+        self.stack.add_titled_with_icon(
+            page, "share", "Share & Pair", "network-transmit-receive-symbolic"
+        )
+
+        self.paired_group = Adw.PreferencesGroup(
+            title="Paired Devices",
+            description="Drag &amp; drop files directly onto a device, send folders, ring, or control media",
+        )
+        page.add(self.paired_group)
+        self.paired_rows = []
+
+        pair_group = Adw.PreferencesGroup(title="Pair New Device")
+        page.add(pair_group)
+
+        self.pair_mode_row = Adw.SwitchRow(
+            title="Accept Incoming Pairing Requests",
+            subtitle="Allow your Android device to pair via QR code or nearby scan",
+        )
+        self.pair_mode_row.connect("notify::active", self._on_pair_mode_toggled)
+        pair_group.add(self.pair_mode_row)
+
+        qr_row = Adw.ActionRow(
+            title="Show Pairing QR Code",
+            subtitle="Scan from SmartShare on your Android phone",
+        )
+        qr_btn = Gtk.Button(label="Show QR", valign=Gtk.Align.CENTER)
+        qr_btn.add_css_class("suggested-action")
+        qr_btn.connect("clicked", lambda *_: self._show_qr_dialog())
+        qr_row.add_suffix(qr_btn)
+        qr_row.set_activatable_widget(qr_btn)
+        pair_group.add(qr_row)
+
+        self.manual_pair_entry = Adw.EntryRow(title="Pair with smartshare:// URI or IP:PORT")
+        pair_btn = Gtk.Button(label="Pair", valign=Gtk.Align.CENTER)
+        pair_btn.connect("clicked", lambda *_: self._manual_pair())
+        self.manual_pair_entry.add_suffix(pair_btn)
+        pair_group.add(self.manual_pair_entry)
+
+        self.nearby_group = Adw.PreferencesGroup(
+            title="Nearby Devices (mDNS &amp; Quick Share)"
+        )
+        page.add(self.nearby_group)
+        self.nearby_rows = []
+
+    def _on_pair_mode_toggled(self, row, _pspec):
+        enabled = row.get_active()
+        self.run_async(
+            lambda: self.client.call("SetPairingMode", "b", (enabled,)),
+            lambda _r: self.toast(
+                "Pairing mode enabled" if enabled else "Pairing mode disabled"
+            ),
+        )
+
+    def _manual_pair(self):
+        target = self.manual_pair_entry.get_text().strip()
+        if not target:
+            return
+        self.toast(f"Pairing with {target}...")
+        self.run_async(
+            lambda: self.client.call("PairWith", "s", (target,)),
+            lambda _r: (self.toast("Paired successfully"), self.refresh_all()),
+        )
+
+    def _show_qr_dialog(self):
+        def fetch_qr():
+            self.client.call("SetPairingMode", "b", (True,))
+            cli_bin = os.path.expanduser("~/.local/bin/smartshare-cli")
+            if not os.path.exists(cli_bin):
+                cli_bin = "smartshare-cli"
+            out = subprocess.check_output(
+                [cli_bin, "pair-qr", "--accept"], text=True, timeout=5
+            )
+            return parse_dense1x2_qr(out)
+
+        def show(parsed):
+            uri, matrix = parsed
+            self.pair_mode_row.set_active(True)
+            dialog = Adw.Dialog(title="Pair Android Phone", content_width=380, content_height=460)
+            box = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=12,
+                margin_top=16,
+                margin_bottom=16,
+                margin_start=16,
+                margin_end=16,
+                halign=Gtk.Align.CENTER,
+            )
+            toolbar = Adw.ToolbarView()
+            toolbar.add_top_bar(Adw.HeaderBar())
+            toolbar.set_content(box)
+            dialog.set_child(toolbar)
+
+            if matrix:
+                area = Gtk.DrawingArea(content_width=300, content_height=300)
+
+                def draw(_area, cr, width, height):
+                    cr.set_source_rgb(1, 1, 1)
+                    cr.paint()
+                    rows = len(matrix)
+                    cols = len(matrix[0]) if rows else 0
+                    if rows == 0 or cols == 0:
+                        return
+                    cell = min(width / cols, height / rows)
+                    ox = (width - cell * cols) / 2.0
+                    oy = (height - cell * rows) / 2.0
+                    cr.set_source_rgb(0.06, 0.06, 0.08)
+                    for r_idx, row in enumerate(matrix):
+                        for c_idx, dark in enumerate(row):
+                            if dark:
+                                cr.rectangle(
+                                    ox + c_idx * cell,
+                                    oy + r_idx * cell,
+                                    cell + 0.35,
+                                    cell + 0.35,
+                                )
+                    cr.fill()
+
+                area.set_draw_func(draw)
+                box.append(area)
+
+            lbl = Gtk.Label(
+                label=uri or "Unavailable",
+                wrap=True,
+                selectable=True,
+                max_width_chars=44,
+            )
+            lbl.add_css_class("monospace")
+            lbl.add_css_class("caption")
+            box.append(lbl)
+
+            copy_btn = Gtk.Button(label="Copy Pairing URI")
+            copy_btn.connect(
+                "clicked",
+                lambda *_: (
+                    self.get_clipboard().set(uri),
+                    self.toast("Pairing URI copied"),
+                ),
+            )
+            box.append(copy_btn)
+            dialog.present(self)
+
+        self.run_async(fetch_qr, show)
+
+    def _render_paired_devices(self, devices):
+        for row in self.paired_rows:
+            self.paired_group.remove(row)
+        self.paired_rows.clear()
+
+        if not devices:
+            row = Adw.ActionRow(
+                title="No paired devices yet",
+                subtitle="Enable incoming pairing below and scan QR from SmartShare Android",
+            )
+            self.paired_group.add(row)
+            self.paired_rows.append(row)
+            return
+
+        for dev in devices:
+            dev_id = dev["device_id"]
+            name = dev.get("name", dev_id)
+            os_name = dev.get("os", "")
+            last_addr = dev.get("last_addr") or "offline"
+
+            exp = Adw.ExpanderRow(
+                title=esc(name),
+                subtitle=esc(f"{os_name} • {dev_id} • {last_addr}"),
+                expanded=True,
+            )
+
+            # Drag-and-drop destination directly onto paired device header
+            drop_pill = Gtk.Label(label="Drop files here", valign=Gtk.Align.CENTER)
+            drop_pill.add_css_class("dim-label")
+            drop_pill.add_css_class("caption")
+            drop_target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+            drop_target.connect("drop", self._on_drop_files, dev_id, name)
+            exp.add_controller(drop_target)
+            exp.add_suffix(drop_pill)
+
+            send_files_btn = Gtk.Button(label="Send Files", valign=Gtk.Align.CENTER)
+            send_files_btn.add_css_class("suggested-action")
+            send_files_btn.connect("clicked", lambda _b, did=dev_id: self._pick_files(did))
+            exp.add_suffix(send_files_btn)
+
+            actions_row = Adw.ActionRow(title="Quick Actions")
+            box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+
+            folder_btn = Gtk.Button(label="Folder")
+            folder_btn.connect("clicked", lambda _b, did=dev_id: self._pick_folder(did))
+            box.append(folder_btn)
+
+            clip_btn = Gtk.Button(label="Clipboard")
+            clip_btn.connect("clicked", lambda _b, did=dev_id: self._send_clipboard(did))
+            box.append(clip_btn)
+
+            ring_btn = Gtk.Button(label="Ring")
+            ring_btn.connect("clicked", lambda _b, did=dev_id: self._toggle_ring(did))
+            box.append(ring_btn)
+
+            prev_btn = Gtk.Button(icon_name="media-skip-backward-symbolic", tooltip_text="Previous")
+            prev_btn.connect("clicked", lambda _b, did=dev_id: self._media(did, "prev"))
+            play_btn = Gtk.Button(icon_name="media-playback-start-symbolic", tooltip_text="Play/Pause")
+            play_btn.connect("clicked", lambda _b, did=dev_id: self._media(did, "play-pause"))
+            next_btn = Gtk.Button(icon_name="media-skip-forward-symbolic", tooltip_text="Next")
+            next_btn.connect("clicked", lambda _b, did=dev_id: self._media(did, "next"))
+            box.append(prev_btn)
+            box.append(play_btn)
+            box.append(next_btn)
+
+            unpair_btn = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Unpair")
+            unpair_btn.add_css_class("destructive-action")
+            unpair_btn.connect("clicked", lambda _b, did=dev_id: self._unpair(did))
+            box.append(unpair_btn)
+
+            actions_row.add_suffix(box)
+            exp.add_row(actions_row)
+
+            url_row = Adw.EntryRow(title="Send URL to open on phone")
+            go_btn = Gtk.Button(label="Open", valign=Gtk.Align.CENTER)
+            go_btn.connect("clicked", lambda _b, r=url_row, did=dev_id: self._handoff_url(did, r))
+            url_row.add_suffix(go_btn)
+            exp.add_row(url_row)
+
+            self.paired_group.add(exp)
+            self.paired_rows.append(exp)
+
+    def _on_drop_files(self, _target, value, _x, _y, dev_id, name):
+        files = value.get_files() if isinstance(value, Gdk.FileList) else []
+        paths = [f.get_path() for f in files if f.get_path()]
+        if not paths:
+            return False
+        self._send_paths(dev_id, paths, name)
+        return True
+
+    def _pick_files(self, dev_id):
+        dialog = Gtk.FileDialog(title="Select files to send")
+        dialog.open_multiple(self, None, self._on_files_picked, dev_id)
+
+    def _on_files_picked(self, dialog, res, dev_id):
+        try:
+            files = dialog.open_multiple_finish(res)
+        except Exception:
+            return
+        paths = [files.get_item(i).get_path() for i in range(files.get_n_items())]
+        paths = [p for p in paths if p]
+        if paths:
+            self._send_paths(dev_id, paths, dev_id)
+
+    def _pick_folder(self, dev_id):
+        dialog = Gtk.FileDialog(title="Select folder to send")
+        dialog.select_folder(self, None, self._on_folder_picked, dev_id)
+
+    def _on_folder_picked(self, dialog, res, dev_id):
+        try:
+            folder = dialog.select_folder_finish(res)
+        except Exception:
+            return
+        if folder and folder.get_path():
+            self._send_paths(dev_id, [folder.get_path()], dev_id)
+
+    def _send_paths(self, dev_id, paths, label):
+        self.toast(f"Sending {len(paths)} item(s) to {label}...")
+        self.run_async(
+            lambda: self.client.call("SendPaths", "sas", (dev_id, paths)),
+            lambda tid: self.toast(f"Transfer started ({tid[:8]})"),
+        )
+
+    def _send_clipboard(self, dev_id):
+        def got_text(_cb, res):
+            try:
+                text = self.get_clipboard().read_text_finish(res)
+            except Exception as e:
+                self.toast(f"Clipboard read failed: {e}")
+                return
+            if text:
+                self.run_async(
+                    lambda: self.client.call("SendClipboardText", "ss", (dev_id, text)),
+                    lambda _r: self.toast("Clipboard sent"),
+                )
+
+        self.get_clipboard().read_text_async(None, got_text)
+
+    def _toggle_ring(self, dev_id):
+        active = not self._ring_state.get(dev_id, False)
+        self._ring_state[dev_id] = active
+        self.run_async(
+            lambda: self.client.call("RingDevice", "sb", (dev_id, active)),
+            lambda _r: self.toast("Ringing phone..." if active else "Stopped ringing"),
+        )
+
+    def _media(self, dev_id, action):
+        self.run_async(
+            lambda: self.client.call("SendMediaControl", "ss", (dev_id, action)),
+            lambda _r: None,
+        )
+
+    def _handoff_url(self, dev_id, entry_row):
+        url = entry_row.get_text().strip()
+        if not url:
+            return
+        if "://" not in url:
+            url = "https://" + url
+        self.run_async(
+            lambda: self.client.call("SendHandoffUrl", "sss", (dev_id, url, "")),
+            lambda _r: (entry_row.set_text(""), self.toast("URL opened on phone")),
+        )
+
+    def _unpair(self, dev_id):
+        self.run_async(
+            lambda: self.client.call("Unpair", "s", (dev_id,)),
+            lambda _r: (self.toast("Unpaired"), self.refresh_all()),
+        )
+
+    def _render_nearby_peers(self, peers, qs_peers):
+        for row in self.nearby_rows:
+            self.nearby_group.remove(row)
+        self.nearby_rows.clear()
+
+        if not peers and not qs_peers:
+            row = Adw.ActionRow(
+                title="No nearby peers discovered right now",
+                subtitle="Make sure your phone and laptop are on the same Wi-Fi",
+            )
+            self.nearby_group.add(row)
+            self.nearby_rows.append(row)
+            return
+
+        paired_ids = {d["device_id"] for d in self.paired_devices}
+        for p in peers:
+            pid = p.get("device_id", "")
+            addrs = p.get("addrs") or []
+            addr = addrs[0] if addrs else ""
+            badge = " (paired)" if pid in paired_ids else ""
+            row = Adw.ActionRow(
+                title=esc(f"{p.get('name', pid)}{badge}"),
+                subtitle=esc(f"{p.get('os', '')} • {addr}"),
+            )
+            if pid not in paired_ids and addr:
+                btn = Gtk.Button(label="Pair", valign=Gtk.Align.CENTER)
+                btn.connect("clicked", lambda _b, a=addr: self._pair_addr(a))
+                row.add_suffix(btn)
+            self.nearby_group.add(row)
+            self.nearby_rows.append(row)
+
+        for q in qs_peers:
+            row = Adw.ActionRow(
+                title=esc(f"{q.get('name', 'Quick Share device')} (Quick Share)"),
+                subtitle=esc(q.get("endpoint_id", "") or q.get("addr", "")),
+            )
+            self.nearby_group.add(row)
+            self.nearby_rows.append(row)
+
+    def _pair_addr(self, addr):
+        self.toast(f"Connecting to {addr}...")
+        self.run_async(
+            lambda: self.client.call("PairWith", "s", (addr,)),
+            lambda _r: (self.toast("Pair request sent"), self.refresh_all()),
+        )
+
+    # ------------------------------------------------------------------ Settings Page
+    def _build_settings_page(self):
+        page = Adw.PreferencesPage()
+        self.stack.add_titled_with_icon(
+            page, "settings", "Settings", "emblem-system-symbolic"
+        )
+
+        rx_group = Adw.PreferencesGroup(title="Received Files")
+        page.add(rx_group)
+
+        self.rx_row = Adw.ActionRow(title="Receive Directory", subtitle="Loading...")
+        open_rx_btn = Gtk.Button(icon_name="folder-open-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Open Folder")
+        open_rx_btn.connect("clicked", lambda *_: self._open_receive_dir())
+        change_rx_btn = Gtk.Button(label="Change", valign=Gtk.Align.CENTER)
+        change_rx_btn.connect("clicked", lambda *_: self._change_receive_dir())
+        self.rx_row.add_suffix(open_rx_btn)
+        self.rx_row.add_suffix(change_rx_btn)
+        rx_group.add(self.rx_row)
+
+        self.node_group = Adw.PreferencesGroup(title="Local Node &amp; Service")
+        page.add(self.node_group)
+
+        self.node_info_row = Adw.ActionRow(title="Node Status", subtitle="Connecting...")
+        restart_btn = Gtk.Button(label="Restart Service", valign=Gtk.Align.CENTER)
+        restart_btn.connect("clicked", self._on_restart_daemon)
+        self.node_info_row.add_suffix(restart_btn)
+        self.node_group.add(self.node_info_row)
+
+    def _open_receive_dir(self):
+        path = self.rx_row.get_subtitle()
+        if path and os.path.isdir(path):
+            subprocess.Popen(["xdg-open", path])
+
+    def _change_receive_dir(self):
+        dialog = Gtk.FileDialog(title="Choose SmartShare receive directory")
+        dialog.select_folder(self, None, self._on_rx_picked)
+
+    def _on_rx_picked(self, dialog, res):
+        try:
+            folder = dialog.select_folder_finish(res)
+        except Exception:
+            return
+        if folder and folder.get_path():
+            path = folder.get_path()
+            self.run_async(
+                lambda: self.client.call("SetReceiveDir", "s", (path,)),
+                lambda _r: (self.rx_row.set_subtitle(path), self.toast("Receive directory updated")),
+            )
+
+    def _on_start_daemon(self, *_args):
+        def start():
+            subprocess.run(["systemctl", "--user", "start", "smartshared.service"], check=True)
+            self.client.reset()
+
+        self.run_async(start, lambda _r: (self.daemon_banner.set_revealed(False), self.refresh_all()))
+
+    def _on_restart_daemon(self, *_args):
+        def restart():
+            subprocess.run(["systemctl", "--user", "restart", "smartshared.service"], check=True)
+            self.client.reset()
+
+        self.run_async(restart, lambda _r: (self.toast("Daemon restarted"), self.refresh_all()))
+
+    # ------------------------------------------------------------------ Refresh Loop
+    def refresh_all(self):
+        def fetch():
+            status = json.loads(self.client.call("GetStatus") or "{}")
+            paired = json.loads(self.client.call("ListPairedDevices") or "[]")
+            nearby = json.loads(self.client.call("ListDiscoveredPeers") or "[]")
+            qs = json.loads(self.client.call("ListQuicksharePeers") or "[]")
+            rx_dir = self.client.call("GetReceiveDir") or ""
+            try:
+                prefer_usb = self.client.call("GetPreferUsb")
+            except Exception:
+                prefer_usb = None
+            return status, paired, nearby, qs, rx_dir, prefer_usb
+
+        def apply(data):
+            status, paired, nearby, qs, rx_dir, prefer_usb = data
+            self.daemon_banner.set_revealed(False)
+            if prefer_usb is not None:
+                self.prefer_usb_row.set_active(bool(prefer_usb))
+            prev_ids = [d["device_id"] for d in self.paired_devices]
+            self.paired_devices = paired
+            new_ids = [d["device_id"] for d in self.paired_devices]
+
+            if prev_ids != new_ids or self.app_device_model.get_n_items() != len(paired):
+                while self.app_device_model.get_n_items() > 0:
+                    self.app_device_model.remove(0)
+                for d in paired:
+                    self.app_device_model.append(f"{d.get('name', d['device_id'])} ({d['device_id']})")
+                if paired and not self.remote_apps:
+                    self.load_remote_apps()
+
+            self._render_paired_devices(paired)
+            self._render_nearby_peers(nearby, qs)
+
+            self.rx_row.set_subtitle(esc(rx_dir or status.get("receive_dir", "")))
+            self.node_info_row.set_subtitle(
+                esc(f"{status.get('name', '')} • ID {status.get('device_id', '')} • {status.get('listen_addr', '')}")
+            )
+
+        self.run_async(fetch, apply, on_err=lambda msg: self.node_info_row.set_subtitle(esc(msg)))
+
+
+class SmartShareApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+    def do_activate(self):
+        win = self.props.active_window
+        if not win:
+            win = SmartShareWindow(self)
+        win.present()
+
+
+def main():
+    app = SmartShareApp()
+    sys.exit(app.run(sys.argv))
+
+
+if __name__ == "__main__":
+    main()

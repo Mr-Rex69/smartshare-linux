@@ -89,10 +89,10 @@ enum Cmd {
         #[arg(long, default_value_t = 30)]
         fps: u32,
         /// Audio jitter buffer in ms
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 60)]
         audio_buffer: u32,
-        /// Video jitter buffer in ms
-        #[arg(long, default_value_t = 50)]
+        /// Video jitter buffer in ms (0 = minimum input lag)
+        #[arg(long, default_value_t = 0)]
         video_buffer: u32,
         /// Keep Samsung/Android virtual display system bar instead of pure single-app window
         #[arg(long)]
@@ -112,9 +112,9 @@ enum Cmd {
         bitrate: u32,
         #[arg(long, default_value_t = 30)]
         fps: u32,
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 60)]
         audio_buffer: u32,
-        #[arg(long, default_value_t = 50)]
+        #[arg(long, default_value_t = 0)]
         video_buffer: u32,
     },
     /// Forward a local TCP port over QUIC to a phone localabstract socket (used by smartshare-adb-shim)
