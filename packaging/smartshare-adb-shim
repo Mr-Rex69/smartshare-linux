@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Lightweight ADB shim enabling official scrcpy v5.2 (full mouse, touch, keyboard,
-# flex-display resizing, and PipeWire audio) to run over SmartShare's encrypted QUIC tunnel.
+# flex-display resizing, PipeWire audio, and drag-and-drop push) over SmartShare QUIC.
 
 CLI="${SMARTSHARE_CLI:-$HOME/.local/bin/smartshare-cli}"
 DEVICE_ID="${SMARTSHARE_DEVICE_ID:-}"
@@ -33,8 +33,20 @@ case "$cmd" in
     exit 0
     ;;
   push)
-    # scrcpy-server v5.2 is already bundled in the SmartShare Android APK assets.
-    exit 0
+    src="${1:-}"
+    # Ignore scrcpy-server bootstrap push (already bundled in APK assets),
+    # and route user drag-and-drop files through SmartShare QUIC streaming!
+    case "$src" in
+      *scrcpy-server|*scrcpy-server.jar|"")
+        exit 0
+        ;;
+      *)
+        if [[ -n "$DEVICE_ID" && -e "$src" ]]; then
+          "$CLI" send "$DEVICE_ID" "$src" >/dev/null
+        fi
+        exit 0
+        ;;
+    esac
     ;;
   forward)
     if [[ "${1:-}" == "--remove" ]]; then
@@ -52,7 +64,6 @@ case "$cmd" in
     ;;
   shell)
     raw="$*"
-    # Extract args after `com.genymobile.scrcpy.Server`
     if [[ "$raw" == *"com.genymobile.scrcpy.Server "* ]]; then
       args="${raw#*com.genymobile.scrcpy.Server }"
       sid=$("$CLI" launch-scrcpy "$DEVICE_ID" "$args")
@@ -60,7 +71,6 @@ case "$cmd" in
         "$CLI" stop-scrcpy "$DEVICE_ID" "$sid" >/dev/null 2>&1 || true
       }
       trap cleanup EXIT INT TERM
-      # Keep process alive while scrcpy runs; scrcpy terminates it on exit.
       while true; do
         sleep 5 || break
       done
