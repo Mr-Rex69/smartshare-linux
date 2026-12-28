@@ -2,8 +2,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use smartshare_core::{ClipboardPayload, PairingUri, SmartShareNode};
+use smartshare_core::{ClipboardPayload, MediaAction, PairingUri, QuickShareDiscovery, SmartShareNode};
 use zbus::{fdo, interface};
+
+use crate::app_stream::launch_app_stream_viewer;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
@@ -18,6 +20,7 @@ pub struct DaemonStatus {
 
 pub struct SmartShareDbusService {
     pub node: SmartShareNode,
+    pub quickshare: Option<QuickShareDiscovery>,
 }
 
 #[interface(name = "org.smartshare.Daemon1")]
@@ -46,6 +49,15 @@ impl SmartShareDbusService {
         serde_json::to_string(&peers).map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 
+    async fn list_quickshare_peers(&self) -> fdo::Result<String> {
+        let peers = self
+            .quickshare
+            .as_ref()
+            .map(|q| q.current_peers())
+            .unwrap_or_default();
+        serde_json::to_string(&peers).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
     async fn get_pairing_uri(&self, advertise_addr: String) -> fdo::Result<String> {
         let addr_opt = if advertise_addr.trim().is_empty() {
             None
@@ -62,6 +74,14 @@ impl SmartShareDbusService {
     async fn set_pairing_mode(&self, enabled: bool) -> fdo::Result<()> {
         self.node.set_accept_incoming_pairs(enabled);
         Ok(())
+    }
+
+    async fn approve_pair(&self, device_id: String, accept: bool) -> fdo::Result<bool> {
+        Ok(self.node.approve_pair(&device_id, accept))
+    }
+
+    async fn approve_transfer(&self, transfer_id: String, accept: bool) -> fdo::Result<bool> {
+        Ok(self.node.approve_transfer(&transfer_id, accept))
     }
 
     async fn pair_with(&self, uri_or_addr: String) -> fdo::Result<String> {
@@ -107,6 +127,84 @@ impl SmartShareDbusService {
             .send_clipboard(&device_id, payload)
             .await
             .map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn send_handoff_url(
+        &self,
+        device_id: String,
+        url: String,
+        title: String,
+    ) -> fdo::Result<()> {
+        let title_opt = if title.trim().is_empty() {
+            None
+        } else {
+            Some(title)
+        };
+        self.node
+            .send_handoff_url(&device_id, url, title_opt)
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn send_media_control(&self, device_id: String, action: String) -> fdo::Result<()> {
+        let parsed = match action.as_str() {
+            "play-pause" | "play_pause" => MediaAction::PlayPause,
+            "next" => MediaAction::Next,
+            "prev" | "previous" => MediaAction::Previous,
+            "stop" => MediaAction::Stop,
+            "vol-up" | "volume_up" => MediaAction::VolumeUp,
+            "vol-down" | "volume_down" => MediaAction::VolumeDown,
+            "mute" => MediaAction::Mute,
+            _ => return Err(fdo::Error::InvalidArgs(format!("Unknown action: {action}"))),
+        };
+        self.node
+            .send_media_control(&device_id, parsed)
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn ring_device(&self, device_id: String, active: bool) -> fdo::Result<()> {
+        self.node
+            .send_ring(&device_id, active)
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn list_remote_apps(&self, device_id: String) -> fdo::Result<String> {
+        let apps = self
+            .node
+            .request_app_list(&device_id)
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        serde_json::to_string(&apps).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn launch_remote_app(
+        &self,
+        device_id: String,
+        package_name: String,
+        width: u32,
+        height: u32,
+    ) -> fdo::Result<String> {
+        let pkg = if package_name.trim().is_empty() {
+            None
+        } else {
+            Some(package_name)
+        };
+        let (session_id, addr) = launch_app_stream_viewer(
+            self.node.clone(),
+            device_id,
+            pkg,
+            width,
+            height,
+        )
+        .await
+        .map_err(fdo::Error::Failed)?;
+        serde_json::to_string(&serde_json::json!({
+            "session_id": session_id,
+            "local_stream_addr": addr.to_string()
+        }))
+        .map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 
     async fn get_receive_dir(&self) -> fdo::Result<String> {

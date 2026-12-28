@@ -21,6 +21,8 @@ enum Cmd {
     Devices,
     /// List nearby devices discovered over mDNS LAN
     Discover,
+    /// List nearby stock Android devices advertising Google Quick Share (_FC9F5ED42C8A._tcp)
+    QuickshareScan,
     /// Display pairing URI + QR code (and optionally enable incoming pairing)
     PairQr {
         /// Optional LAN IP:PORT to advertise in the QR code
@@ -37,6 +39,14 @@ enum Cmd {
     },
     /// Pair with another device using a smartshare://pair?... URI or IP:PORT
     Pair { target: String },
+    /// Approve a pending incoming pair request
+    AcceptPair { device_id: String },
+    /// Reject a pending incoming pair request
+    RejectPair { device_id: String },
+    /// Approve a pending incoming transfer offer
+    AcceptTx { transfer_id: String },
+    /// Reject a pending incoming transfer offer
+    RejectTx { transfer_id: String },
     /// Remove a paired device by ID
     Unpair { device_id: String },
     /// Send files or folders directly to a paired device
@@ -47,6 +57,40 @@ enum Cmd {
     },
     /// Send a clipboard text snippet to a paired device
     Clip { device_id: String, text: String },
+    /// Handoff a URL to open on a paired device
+    Handoff {
+        device_id: String,
+        url: String,
+        #[arg(long, default_value = "")]
+        title: String,
+    },
+    /// Send media control action (play-pause, next, prev, stop, vol-up, vol-down, mute)
+    Media { device_id: String, action: String },
+    /// Ring a paired device (on/off)
+    Ring {
+        device_id: String,
+        #[arg(value_parser = ["on", "off"], default_value = "on")]
+        state: String,
+    },
+    /// List installed launchable apps on a paired Android device
+    Apps { device_id: String },
+    /// Stream an individual Android app in a desktop window (Chromebook-style)
+    Launch {
+        device_id: String,
+        package_name: String,
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+        #[arg(long, default_value_t = 720)]
+        height: u32,
+    },
+    /// Stream the full phone screen into a desktop window
+    Mirror {
+        device_id: String,
+        #[arg(long, default_value_t = 1080)]
+        width: u32,
+        #[arg(long, default_value_t = 2400)]
+        height: u32,
+    },
     /// Get or set the receive directory
     ReceiveDir { path: Option<PathBuf> },
 }
@@ -68,6 +112,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::Discover => {
             let s: String = proxy.call("ListDiscoveredPeers", &()).await?;
+            println!("{s}");
+        }
+        Cmd::QuickshareScan => {
+            let s: String = proxy.call("ListQuicksharePeers", &()).await?;
             println!("{s}");
         }
         Cmd::PairQr { addr, accept } => {
@@ -94,6 +142,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let res: String = proxy.call("PairWith", &(target,)).await?;
             println!("{res}");
         }
+        Cmd::AcceptPair { device_id } => {
+            let ok: bool = proxy.call("ApprovePair", &(device_id, true)).await?;
+            println!("approved={ok}");
+        }
+        Cmd::RejectPair { device_id } => {
+            let ok: bool = proxy.call("ApprovePair", &(device_id, false)).await?;
+            println!("rejected={ok}");
+        }
+        Cmd::AcceptTx { transfer_id } => {
+            let ok: bool = proxy.call("ApproveTransfer", &(transfer_id, true)).await?;
+            println!("approved={ok}");
+        }
+        Cmd::RejectTx { transfer_id } => {
+            let ok: bool = proxy.call("ApproveTransfer", &(transfer_id, false)).await?;
+            println!("rejected={ok}");
+        }
         Cmd::Unpair { device_id } => {
             let removed: bool = proxy.call("Unpair", &(device_id,)).await?;
             println!("removed={removed}");
@@ -114,6 +178,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Cmd::Clip { device_id, text } => {
             let _: () = proxy.call("SendClipboardText", &(device_id, text)).await?;
             println!("clipboard_sent=true");
+        }
+        Cmd::Handoff {
+            device_id,
+            url,
+            title,
+        } => {
+            let _: () = proxy.call("SendHandoffUrl", &(device_id, url, title)).await?;
+            println!("handoff_sent=true");
+        }
+        Cmd::Media { device_id, action } => {
+            let _: () = proxy.call("SendMediaControl", &(device_id, action)).await?;
+            println!("media_sent=true");
+        }
+        Cmd::Ring { device_id, state } => {
+            let active = state == "on";
+            let _: () = proxy.call("RingDevice", &(device_id, active)).await?;
+            println!("ring={state}");
+        }
+        Cmd::Apps { device_id } => {
+            let s: String = proxy.call("ListRemoteApps", &(device_id,)).await?;
+            println!("{s}");
+        }
+        Cmd::Launch {
+            device_id,
+            package_name,
+            width,
+            height,
+        } => {
+            let s: String = proxy
+                .call("LaunchRemoteApp", &(device_id, package_name, width, height))
+                .await?;
+            println!("{s}");
+        }
+        Cmd::Mirror {
+            device_id,
+            width,
+            height,
+        } => {
+            let s: String = proxy
+                .call(
+                    "LaunchRemoteApp",
+                    &(device_id, String::new(), width, height),
+                )
+                .await?;
+            println!("{s}");
         }
         Cmd::ReceiveDir { path } => match path {
             Some(p) => {

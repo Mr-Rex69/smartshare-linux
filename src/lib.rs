@@ -1,4 +1,6 @@
+pub mod app_stream;
 pub mod clipboard_wayland;
+pub mod continuity;
 pub mod dbus_api;
 pub mod notify;
 

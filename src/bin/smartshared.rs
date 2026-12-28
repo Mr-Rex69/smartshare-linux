@@ -2,8 +2,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Parser;
-use smartshare_core::{NodeConfig, NodeEvent, SmartShareNode};
+use smartshare_core::{NodeConfig, NodeEvent, QuickShareDiscovery, SmartShareNode};
 use smartshare_linux::clipboard_wayland::{apply_remote_clipboard, spawn_wayland_clipboard_watcher};
+use smartshare_linux::continuity::{
+    handle_handoff_url, handle_media_control, handle_notification, handle_ring,
+};
 use smartshare_linux::dbus_api::SmartShareDbusService;
 use smartshare_linux::notify::{notify_file_received, notify_simple};
 use smartshare_linux::{DBUS_NAME, DBUS_PATH};
@@ -61,7 +64,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let node = SmartShareNode::start(cfg).await?;
-    let dbus_service = SmartShareDbusService { node: node.clone() };
+    let quickshare = if !args.no_mdns {
+        QuickShareDiscovery::start().ok()
+    } else {
+        None
+    };
+    let dbus_service = SmartShareDbusService {
+        node: node.clone(),
+        quickshare,
+    };
     let _dbus_conn = connection::Builder::session()?
         .name(DBUS_NAME)?
         .serve_at(DBUS_PATH, dbus_service)?
@@ -69,11 +80,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     info!(name = DBUS_NAME, path = DBUS_PATH, "D-Bus service active");
 
-    // Start Wayland clipboard watcher.
     spawn_wayland_clipboard_watcher(node.clone());
 
-    // Handle node events -> OS clipboard & desktop notifications.
     let mut events = node.subscribe();
+    let node_ev = node.clone();
     tokio::spawn(async move {
         loop {
             match events.recv().await {
@@ -83,13 +93,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &format!("{} ({}) — SAS {sas_code}", device.name, device.os),
                     );
                 }
-                Ok(NodeEvent::PairingRequested { device, sas_code, .. }) => {
+                Ok(NodeEvent::PairingRequested {
+                    device, sas_code, ..
+                }) => {
                     notify_simple(
                         "Pairing requested",
-                        &format!("{} ({}) — code {sas_code}", device.name, device.os),
+                        &format!(
+                            "{} ({}) — SAS {sas_code}. Run: smartshare-cli accept-pair {}",
+                            device.name, device.os, device.device_id
+                        ),
                     );
                 }
-                Ok(NodeEvent::ClipboardReceived { payload, from_name, .. }) => {
+                Ok(NodeEvent::TransferOffered {
+                    transfer_id,
+                    from_name,
+                    file_count,
+                    auto_accepted,
+                    ..
+                }) if !auto_accepted => {
+                    notify_simple(
+                        "Incoming transfer request",
+                        &format!(
+                            "{from_name} wants to send {file_count} file(s). Run: smartshare-cli accept-tx {transfer_id}"
+                        ),
+                    );
+                }
+                Ok(NodeEvent::ClipboardReceived {
+                    payload, from_name, ..
+                }) => {
                     info!(from = %from_name, "Applying incoming clipboard update");
                     apply_remote_clipboard(&payload).await;
                 }
@@ -101,6 +132,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }) => {
                     info!(path = %saved_path.display(), "File received");
                     notify_file_received(relative_path, saved_path, size);
+                }
+                Ok(NodeEvent::HandoffUrlReceived {
+                    from_name,
+                    url,
+                    title,
+                    ..
+                }) => {
+                    handle_handoff_url(from_name, url, title);
+                }
+                Ok(NodeEvent::NotificationReceived {
+                    from_name,
+                    app_name,
+                    title,
+                    body,
+                    otp_code,
+                    ..
+                }) => {
+                    handle_notification(
+                        node_ev.clone(),
+                        from_name,
+                        app_name,
+                        title,
+                        body,
+                        otp_code,
+                    );
+                }
+                Ok(NodeEvent::MediaControlReceived { action, .. }) => {
+                    handle_media_control(action);
+                }
+                Ok(NodeEvent::RingRequested {
+                    from_name, active, ..
+                }) => {
+                    handle_ring(&from_name, active);
                 }
                 Ok(NodeEvent::Error(msg)) => {
                     warn!("SmartShare error: {msg}");
