@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SmartShare
+Comment=Seamless Android and Linux file streaming and Universal Clipboard
+Exec=smartshare-gtk
+Icon=network-wireless
+Terminal=false
+Categories=Network;Utility;
+StartupNotify=true

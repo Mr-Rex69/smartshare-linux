@@ -1,0 +1,36 @@
+[package]
+name = "smartshare-linux"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Linux daemon, D-Bus API, CLI, and GTK4/Libadwaita UI for SmartShare"
+
+[[bin]]
+name = "smartshared"
+path = "src/bin/smartshared.rs"
+
+[[bin]]
+name = "smartshare-cli"
+path = "src/bin/smartshare-cli.rs"
+
+[[bin]]
+name = "smartshare-gtk"
+path = "src/bin/smartshare-gtk.rs"
+required-features = ["gtk-ui"]
+
+[features]
+default = []
+gtk-ui = ["dep:gtk4", "dep:libadwaita"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+gtk4 = { version = "0.9", optional = true }
+libadwaita = { version = "0.7", optional = true, features = ["v1_5"] }
+qrcode = { version = "0.14", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smartshare-core = { path = "../smartshare-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
