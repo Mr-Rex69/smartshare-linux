@@ -7,6 +7,7 @@ use zbus::{fdo, interface};
 
 use crate::app_stream::{
     launch_app_stream_viewer, start_socket_forwarder, stop_socket_forwarder, ForwardMap,
+    StreamLaunchConfig,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,20 +190,43 @@ impl SmartShareDbusService {
         width: u32,
         height: u32,
     ) -> fdo::Result<String> {
+        self.launch_remote_app_ex(device_id, package_name, width, height, 4, 30, 120, 50, true, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn launch_remote_app_ex(
+        &self,
+        device_id: String,
+        package_name: String,
+        width: u32,
+        height: u32,
+        bitrate_mbps: u32,
+        max_fps: u32,
+        audio_buffer_ms: u32,
+        video_buffer_ms: u32,
+        no_decorations: bool,
+        desktop_mode: bool,
+    ) -> fdo::Result<String> {
         let pkg = if package_name.trim().is_empty() {
             None
         } else {
             Some(package_name)
         };
-        let (session_id, addr) = launch_app_stream_viewer(
-            self.node.clone(),
-            device_id,
-            pkg,
+        let cfg = StreamLaunchConfig {
+            package_name: pkg,
             width,
             height,
-        )
-        .await
-        .map_err(fdo::Error::Failed)?;
+            bitrate_mbps,
+            max_fps,
+            audio_buffer_ms,
+            video_buffer_ms,
+            no_decorations,
+            desktop_mode,
+        };
+        let (session_id, addr) = launch_app_stream_viewer(self.node.clone(), device_id, cfg)
+            .await
+            .map_err(fdo::Error::Failed)?;
         serde_json::to_string(&serde_json::json!({
             "session_id": session_id,
             "local_stream_addr": addr.to_string()
