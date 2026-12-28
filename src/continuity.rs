@@ -3,7 +3,7 @@ use tokio::process::Command;
 use tracing::{debug, info, warn};
 
 use crate::clipboard_wayland::apply_remote_clipboard;
-use crate::notify::notify_simple;
+use crate::notify::NotificationBridge;
 
 /// Handles incoming URL Handoff from a paired phone (validates http/https scheme first).
 pub fn handle_handoff_url(from_name: String, url: String, title: Option<String>) {
@@ -33,10 +33,14 @@ pub fn handle_handoff_url(from_name: String, url: String, title: Option<String>)
     });
 }
 
-/// Shows an incoming phone notification and auto-copies extracted 2FA OTPs to Wayland clipboard.
+/// Shows an incoming phone notification in-place (`replaces_id`) and auto-copies 2FA OTPs.
+#[allow(clippy::too_many_arguments)]
 pub fn handle_notification(
     node: SmartShareNode,
+    bridge: NotificationBridge,
+    from_device_id: String,
     from_name: String,
+    id: String,
     app_name: String,
     title: String,
     body: String,
@@ -48,9 +52,11 @@ pub fn handle_notification(
             node.mark_local_clipboard_seen(&payload.sha256);
             apply_remote_clipboard(&payload).await;
             info!(code = %code, app = %app_name, "Auto-copied 2FA OTP to clipboard");
-            notify_simple(
-                &format!("Copied OTP {code} ({app_name})"),
-                &format!("{title}: {body}"),
+            bridge.notify_phone(
+                from_device_id,
+                id,
+                format!("Copied OTP {code} ({app_name})"),
+                format!("{title}: {body}"),
             );
             return;
         }
@@ -60,7 +66,7 @@ pub fn handle_notification(
         } else {
             format!("[{app_name}] {title}")
         };
-        notify_simple(&summary, &body);
+        bridge.notify_phone(from_device_id, id, summary, body);
     });
 }
 
@@ -99,7 +105,7 @@ pub fn handle_media_control(action: MediaAction) {
 
 pub fn handle_ring(from_name: &str, active: bool) {
     if active {
-        notify_simple(
+        crate::notify::notify_simple(
             "Find My Linux",
             &format!("{from_name} is ringing this device!"),
         );

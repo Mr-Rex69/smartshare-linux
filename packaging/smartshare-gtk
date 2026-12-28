@@ -610,7 +610,9 @@ class SmartShareWindow(Adw.ApplicationWindow):
     def _on_files_picked(self, dialog, res, dev_id):
         try:
             files = dialog.open_multiple_finish(res)
-        except Exception:
+        except GLib.Error as exc:
+            if not exc.matches(Gtk.dialog_error_quark(), Gtk.DialogError.DISMISSED):
+                self.toast(f"File picker error: {exc.message}")
             return
         paths = [files.get_item(i).get_path() for i in range(files.get_n_items())]
         paths = [p for p in paths if p]
@@ -624,7 +626,9 @@ class SmartShareWindow(Adw.ApplicationWindow):
     def _on_folder_picked(self, dialog, res, dev_id):
         try:
             folder = dialog.select_folder_finish(res)
-        except Exception:
+        except GLib.Error as exc:
+            if not exc.matches(Gtk.dialog_error_quark(), Gtk.DialogError.DISMISSED):
+                self.toast(f"Folder picker error: {exc.message}")
             return
         if folder and folder.get_path():
             self._send_paths(dev_id, [folder.get_path()], dev_id)
@@ -637,19 +641,10 @@ class SmartShareWindow(Adw.ApplicationWindow):
         )
 
     def _send_clipboard(self, dev_id):
-        def got_text(_cb, res):
-            try:
-                text = self.get_clipboard().read_text_finish(res)
-            except Exception as e:
-                self.toast(f"Clipboard read failed: {e}")
-                return
-            if text:
-                self.run_async(
-                    lambda: self.client.call("SendClipboardText", "ss", (dev_id, text)),
-                    lambda _r: self.toast("Clipboard sent"),
-                )
-
-        self.get_clipboard().read_text_async(None, got_text)
+        self.run_async(
+            lambda: self.client.call("SyncClipboardNow", "s", (dev_id,)),
+            lambda kind: self.toast(f"Sent clipboard ({kind}) to phone"),
+        )
 
     def _toggle_ring(self, dev_id):
         active = not self._ring_state.get(dev_id, False)
@@ -662,7 +657,7 @@ class SmartShareWindow(Adw.ApplicationWindow):
     def _media(self, dev_id, action):
         self.run_async(
             lambda: self.client.call("SendMediaControl", "ss", (dev_id, action)),
-            lambda _r: None,
+            lambda _r: self.toast(f"Sent media: {action}"),
         )
 
     def _handoff_url(self, dev_id, entry_row):
@@ -756,10 +751,48 @@ class SmartShareWindow(Adw.ApplicationWindow):
         self.node_info_row.add_suffix(restart_btn)
         self.node_group.add(self.node_info_row)
 
+    def _reveal_in_file_manager(self, path: str):
+        def worker():
+            try:
+                bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                fm = Gio.DBusProxy.new_sync(
+                    bus,
+                    Gio.DBusProxyFlags.NONE,
+                    None,
+                    "org.freedesktop.FileManager1",
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1",
+                    None,
+                )
+                uri = Gio.File.new_for_path(path).get_uri()
+                fm.call_sync(
+                    "ShowItems",
+                    GLib.Variant("(ass)", ([uri], "")),
+                    Gio.DBusCallFlags.NONE,
+                    5000,
+                    None,
+                )
+                return
+            except Exception:
+                pass
+            for cmd in (["nautilus", "--select", path], ["xdg-open", os.path.dirname(path) or path]):
+                try:
+                    subprocess.Popen(cmd)
+                    return
+                except Exception:
+                    continue
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _open_receive_dir(self):
         path = self.rx_row.get_subtitle()
         if path and os.path.isdir(path):
-            subprocess.Popen(["xdg-open", path])
+            for cmd in (["nautilus", path], ["xdg-open", path]):
+                try:
+                    subprocess.Popen(cmd)
+                    return
+                except Exception:
+                    continue
 
     def _change_receive_dir(self):
         dialog = Gtk.FileDialog(title="Choose SmartShare receive directory")
@@ -862,8 +895,12 @@ class SmartShareWindow(Adw.ApplicationWindow):
             drag_lbl.add_css_class("dim-label")
             row.add_suffix(drag_lbl)
 
-            open_btn = Gtk.Button(icon_name="folder-open-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Open")
-            open_btn.connect("clicked", lambda _b, p=path: subprocess.Popen(["xdg-open", p]))
+            open_btn = Gtk.Button(
+                icon_name="folder-open-symbolic",
+                valign=Gtk.Align.CENTER,
+                tooltip_text="Show in Files",
+            )
+            open_btn.connect("clicked", lambda _b, p=path: self._reveal_in_file_manager(p))
             row.add_suffix(open_btn)
 
             self.recent_group.add(row)

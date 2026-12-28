@@ -12,6 +12,7 @@ use crate::app_stream::{
     launch_app_stream_viewer, start_socket_forwarder, stop_socket_forwarder, ForwardMap,
     StreamLaunchConfig,
 };
+use crate::clipboard_wayland::sync_clipboard_now;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
@@ -146,6 +147,12 @@ impl SmartShareDbusService {
             .send_clipboard(&device_id, payload)
             .await
             .map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn sync_clipboard_now(&self, device_id: String) -> fdo::Result<String> {
+        sync_clipboard_now(&self.node, &device_id)
+            .await
+            .map_err(fdo::Error::Failed)
     }
 
     async fn send_handoff_url(

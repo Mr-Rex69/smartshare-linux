@@ -24,6 +24,7 @@ gtk-ui = ["dep:gtk4", "dep:libadwaita"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+futures-lite = "2"
 gtk4 = { version = "0.9", optional = true }
 libadwaita = { version = "0.7", optional = true, features = ["v1_5"] }
 qrcode = { version = "0.14", default-features = false }

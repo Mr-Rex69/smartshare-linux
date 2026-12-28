@@ -5,13 +5,18 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use clap::Parser;
-use smartshare_core::{ClipboardContent, NodeConfig, NodeEvent, QuickShareDiscovery, SmartShareNode};
-use smartshare_linux::clipboard_wayland::{apply_remote_clipboard, spawn_wayland_clipboard_watcher};
+use smartshare_core::{
+    ClipboardContent, NodeConfig, NodeEvent, NotificationActionKind, QuickShareDiscovery,
+    SmartShareNode,
+};
+use smartshare_linux::clipboard_wayland::{
+    apply_remote_clipboard, copy_received_file_to_clipboard, spawn_wayland_clipboard_watcher,
+};
 use smartshare_linux::continuity::{
     handle_handoff_url, handle_media_control, handle_notification, handle_ring,
 };
 use smartshare_linux::dbus_api::{RecentReceivedItem, RecentReceivedList, SmartShareDbusService};
-use smartshare_linux::notify::{notify_file_received, notify_simple};
+use smartshare_linux::notify::{notify_file_received, notify_simple, NotificationBridge};
 use smartshare_linux::{DBUS_NAME, DBUS_PATH};
 use tracing::{error, info, warn};
 use zbus::connection;
@@ -88,10 +93,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!(name = DBUS_NAME, path = DBUS_PATH, "D-Bus service active");
 
     spawn_wayland_clipboard_watcher(node.clone());
+    let notif_bridge = NotificationBridge::new();
+    notif_bridge.spawn_close_listener(node.clone());
 
     let mut events = node.subscribe();
     let node_ev = node.clone();
     let recent_ev = recent_received.clone();
+    let bridge_ev = notif_bridge.clone();
     tokio::spawn(async move {
         let push_recent = |item: RecentReceivedItem| {
             let mut q = recent_ev.lock().unwrap();
@@ -162,11 +170,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ..
                 }) => {
                     info!(path = %saved_path.display(), "File received");
+                    let label = saved_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&relative_path)
+                        .to_string();
                     push_recent(RecentReceivedItem {
-                        label: relative_path.clone(),
+                        label,
                         path: saved_path.to_string_lossy().to_string(),
                         size,
                         kind: "file".into(),
+                    });
+                    let node_clip = node_ev.clone();
+                    let path_clip = saved_path.clone();
+                    tokio::spawn(async move {
+                        copy_received_file_to_clipboard(&node_clip, &path_clip).await;
                     });
                     notify_file_received(relative_path, saved_path, size);
                 }
@@ -179,7 +197,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     handle_handoff_url(from_name, url, title);
                 }
                 Ok(NodeEvent::NotificationReceived {
+                    from_device_id,
                     from_name,
+                    id,
                     app_name,
                     title,
                     body,
@@ -188,12 +208,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }) => {
                     handle_notification(
                         node_ev.clone(),
+                        bridge_ev.clone(),
+                        from_device_id,
                         from_name,
+                        id,
                         app_name,
                         title,
                         body,
                         otp_code,
                     );
+                }
+                Ok(NodeEvent::NotificationActionReceived {
+                    from_device_id,
+                    id,
+                    action: NotificationActionKind::Dismiss,
+                }) => {
+                    bridge_ev.dismiss_from_phone(&from_device_id, &id);
                 }
                 Ok(NodeEvent::MediaControlReceived { action, .. }) => {
                     handle_media_control(action);

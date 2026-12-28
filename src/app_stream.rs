@@ -213,7 +213,6 @@ pub async fn launch_app_stream_viewer(
                     &format!("--audio-buffer={}", cfg.audio_buffer_ms.min(40)),
                     &format!("--video-buffer={}", cfg.video_buffer_ms),
                     "--no-mouse-hover",
-                    "--display-ime-policy=local",
                     &format!("--window-title={title} [USB]"),
                 ]);
         } else {
@@ -234,7 +233,6 @@ pub async fn launch_app_stream_viewer(
                     &format!("--audio-buffer={}", cfg.audio_buffer_ms),
                     &format!("--video-buffer={}", cfg.video_buffer_ms),
                     "--no-mouse-hover",
-                    "--display-ime-policy=local",
                     &format!("--window-title={title}"),
                 ]);
         }
@@ -244,6 +242,7 @@ pub async fn launch_app_stream_viewer(
                 &format!("--new-display={}x{}/240", cfg.width, cfg.height),
                 "--flex-display",
                 "--no-vd-destroy-content",
+                "--display-ime-policy=local",
                 &format!("--start-app={pkg}"),
             ]);
             if cfg.no_decorations {
