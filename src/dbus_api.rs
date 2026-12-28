@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use smartshare_core::{ClipboardPayload, MediaAction, PairingUri, QuickShareDiscovery, SmartShareNode};
 use zbus::{fdo, interface};
 
-use crate::app_stream::launch_app_stream_viewer;
+use crate::app_stream::{
+    launch_app_stream_viewer, start_socket_forwarder, stop_socket_forwarder, ForwardMap,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
@@ -21,6 +23,7 @@ pub struct DaemonStatus {
 pub struct SmartShareDbusService {
     pub node: SmartShareNode,
     pub quickshare: Option<QuickShareDiscovery>,
+    pub forwards: ForwardMap,
 }
 
 #[interface(name = "org.smartshare.Daemon1")]
@@ -209,6 +212,41 @@ impl SmartShareDbusService {
 
     async fn get_receive_dir(&self) -> fdo::Result<String> {
         Ok(self.node.receive_dir().await.to_string_lossy().to_string())
+    }
+
+    async fn forward_socket(
+        &self,
+        device_id: String,
+        local_port: u16,
+        socket_name: String,
+    ) -> fdo::Result<u16> {
+        start_socket_forwarder(
+            self.node.clone(),
+            self.forwards.clone(),
+            device_id,
+            local_port,
+            socket_name,
+        )
+        .await
+        .map_err(fdo::Error::Failed)
+    }
+
+    async fn remove_forward(&self, local_port: u16) -> fdo::Result<bool> {
+        Ok(stop_socket_forwarder(&self.forwards, local_port))
+    }
+
+    async fn launch_scrcpy(&self, device_id: String, args: String) -> fdo::Result<String> {
+        self.node
+            .launch_scrcpy(&device_id, args)
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn stop_scrcpy(&self, device_id: String, session_id: String) -> fdo::Result<()> {
+        self.node
+            .stop_scrcpy(&device_id, session_id)
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 
     async fn set_receive_dir(&self, path: String) -> fdo::Result<()> {
