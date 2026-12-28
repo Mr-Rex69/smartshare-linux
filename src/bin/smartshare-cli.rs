@@ -91,6 +91,18 @@ enum Cmd {
         #[arg(long, default_value_t = 2400)]
         height: u32,
     },
+    /// Forward a local TCP port over QUIC to a phone localabstract socket (used by smartshare-adb-shim)
+    ForwardSocket {
+        device_id: String,
+        local_port: u16,
+        socket_name: String,
+    },
+    /// Remove an active local socket forwarder
+    RemoveForward { local_port: u16 },
+    /// Start scrcpy-server on paired Android via Shizuku
+    LaunchScrcpy { device_id: String, args: String },
+    /// Stop scrcpy-server on paired Android
+    StopScrcpy { device_id: String, session_id: String },
     /// Get or set the receive directory
     ReceiveDir { path: Option<PathBuf> },
 }
@@ -223,6 +235,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .await?;
             println!("{s}");
+        }
+        Cmd::ForwardSocket {
+            device_id,
+            local_port,
+            socket_name,
+        } => {
+            let port: u16 = proxy
+                .call("ForwardSocket", &(device_id, local_port, socket_name))
+                .await?;
+            println!("{port}");
+        }
+        Cmd::RemoveForward { local_port } => {
+            let ok: bool = proxy.call("RemoveForward", &(local_port,)).await?;
+            println!("{ok}");
+        }
+        Cmd::LaunchScrcpy { device_id, args } => {
+            let sid: String = proxy.call("LaunchScrcpy", &(device_id, args)).await?;
+            println!("{sid}");
+        }
+        Cmd::StopScrcpy {
+            device_id,
+            session_id,
+        } => {
+            let _: () = proxy.call("StopScrcpy", &(device_id, session_id)).await?;
         }
         Cmd::ReceiveDir { path } => match path {
             Some(p) => {
