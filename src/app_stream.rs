@@ -1,14 +1,88 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use smartshare_core::{AppStreamRole, SmartShareNode};
 use tokio::io::{copy_bidirectional, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::process::Command;
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-/// Opens an encrypted SmartShare AppStream QUIC tunnel to a paired Android phone,
-/// exposes a local loopback TCP bridge, and launches a native low-latency Wayland viewer
-/// (`mpv` or `ffplay`) in its own window (which niri tiles/floats seamlessly).
+pub type ForwardMap = Arc<Mutex<HashMap<u16, JoinHandle<()>>>>;
+
+/// Starts a local TCP listener on `127.0.0.1:<port>` that forwards each accepted connection
+/// over a dedicated encrypted SmartShare QUIC `SocketTunnel` to `localabstract:<socket_name>` on Android.
+pub async fn start_socket_forwarder(
+    node: SmartShareNode,
+    forwards: ForwardMap,
+    device_id: String,
+    local_port: u16,
+    socket_name: String,
+) -> Result<u16, String> {
+    if let Some(old) = forwards.lock().unwrap().remove(&local_port) {
+        old.abort();
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", local_port))
+        .await
+        .map_err(|e| format!("bind 127.0.0.1:{local_port} failed: {e}"))?;
+    let bound_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let node_c = node.clone();
+            let dev_c = device_id.clone();
+            let sock_c = socket_name.clone();
+            tokio::spawn(async move {
+                match node_c.open_socket_tunnel(&dev_c, &sock_c).await {
+                    Ok((_tid, mut q_send, mut q_recv)) => {
+                        let mut joined = tokio::io::join(&mut q_recv, &mut q_send);
+                        let _ = copy_bidirectional(&mut tcp, &mut joined).await;
+                        let _ = tcp.shutdown().await;
+                    }
+                    Err(e) => {
+                        warn!(socket = %sock_c, "SocketTunnel open failed: {e}");
+                    }
+                }
+            });
+        }
+    });
+
+    forwards.lock().unwrap().insert(bound_port, handle);
+    info!(port = bound_port, socket = %socket_name, "Socket forwarder listening");
+    Ok(bound_port)
+}
+
+pub fn stop_socket_forwarder(forwards: &ForwardMap, local_port: u16) -> bool {
+    if let Some(handle) = forwards.lock().unwrap().remove(&local_port) {
+        handle.abort();
+        true
+    } else {
+        false
+    }
+}
+
+fn find_scrcpy_paths() -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let home = std::env::var_os("HOME")?;
+    let base = PathBuf::from(home).join(".local");
+    let scrcpy_bin = base.join("share/smartshare/scrcpy/scrcpy");
+    let scrcpy_srv = base.join("share/smartshare/scrcpy/scrcpy-server");
+    let shim = base.join("bin/smartshare-adb-shim");
+    if scrcpy_bin.is_file() && shim.is_file() {
+        Some((scrcpy_bin, scrcpy_srv, shim))
+    } else {
+        None
+    }
+}
+
+/// Launches an interactive Chromebook-style Android App window (or full-screen mirror).
+/// Uses official `scrcpy` v5.2 via `smartshare-adb-shim` over QUIC when installed (full mouse,
+/// touch, scroll, keyboard, flex-display resizing, and PipeWire audio), falling back to raw `mpv`/`ffplay`.
 pub async fn launch_app_stream_viewer(
     node: SmartShareNode,
     device_id: String,
@@ -16,6 +90,50 @@ pub async fn launch_app_stream_viewer(
     width: u32,
     height: u32,
 ) -> Result<(String, SocketAddr), String> {
+    if let Some((scrcpy_bin, scrcpy_srv, shim)) = find_scrcpy_paths() {
+        let title = package_name
+            .as_deref()
+            .map(|p| format!("SmartShare — {p}"))
+            .unwrap_or_else(|| "SmartShare — Phone Screen".to_string());
+
+        let mut cmd = Command::new(&scrcpy_bin);
+        cmd.env("ADB", &shim)
+            .env("SMARTSHARE_DEVICE_ID", &device_id)
+            .env("SCRCPY_SERVER_PATH", &scrcpy_srv)
+            .args([
+                "-s",
+                &device_id,
+                "--force-adb-forward",
+                "--no-cleanup",
+                "--no-power-on",
+                "--port=27183:27283",
+                &format!("--window-title={title}"),
+            ]);
+
+        if let Some(pkg) = &package_name {
+            cmd.args([
+                &format!("--new-display={width}x{height}/240"),
+                "--flex-display",
+                "--no-vd-destroy-content",
+                &format!("--start-app={pkg}"),
+            ]);
+        } else {
+            let max_dim = width.max(height);
+            cmd.arg(format!("--max-size={max_dim}"));
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn scrcpy: {e}"))?;
+        let pid = child.id().unwrap_or(0);
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        info!(device_id = %device_id, pid = pid, "Interactive scrcpy-over-QUIC session spawned");
+        return Ok((format!("scrcpy-pid-{pid}"), "127.0.0.1:27183".parse().unwrap()));
+    }
+
+    // Fallback: view-only raw H.264 stream via mpv / ffplay.
     let (session_id, mut quic_send, mut quic_recv) = node
         .open_app_stream(
             &device_id,
@@ -23,7 +141,7 @@ pub async fn launch_app_stream_viewer(
             width,
             height,
             240,
-            true,
+            false,
             AppStreamRole::Video,
         )
         .await
@@ -53,7 +171,7 @@ pub async fn launch_app_stream_viewer(
         let _ = node.stop_app_stream(&device_id, sid_clone).await;
     });
 
-    info!(session_id = %session_id, addr = %local_addr, "AppStream viewer bridge active");
+    info!(session_id = %session_id, addr = %local_addr, "AppStream viewer bridge active (fallback)");
     Ok((session_id, local_addr))
 }
 
@@ -94,6 +212,6 @@ async fn spawn_viewer(addr: SocketAddr, title: &str) -> Option<tokio::process::C
         return Some(child);
     }
 
-    warn!("Neither mpv nor ffplay could be spawned; raw stream available at {url}");
+    warn!("Neither scrcpy, mpv, nor ffplay could be spawned; raw stream available at {url}");
     None
 }
