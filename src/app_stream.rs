@@ -65,6 +65,7 @@ async fn spawn_viewer(addr: SocketAddr, title: &str) -> Option<tokio::process::C
         .arg("--untimed")
         .arg("--no-cache")
         .arg("--demuxer-lavf-format=h264")
+        .arg("--demuxer-lavf-o=probesize=32768,analyzeduration=0")
         .arg(&url)
         .spawn()
     {
@@ -72,7 +73,21 @@ async fn spawn_viewer(addr: SocketAddr, title: &str) -> Option<tokio::process::C
     }
 
     if let Ok(child) = Command::new("ffplay")
-        .args(["-window_title", title, "-fflags", "nobuffer", "-flags", "low_delay", "-framedrop", "-f", "h264"])
+        .args([
+            "-window_title",
+            title,
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
+            "-framedrop",
+            "-f",
+            "h264",
+        ])
         .arg(&url)
         .spawn()
     {
