@@ -1,7 +1,8 @@
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use smartshare_core::{ClipboardPayload, MediaAction, PairingUri, QuickShareDiscovery, SmartShareNode};
@@ -23,11 +24,22 @@ pub struct DaemonStatus {
     pub discovered_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentReceivedItem {
+    pub label: String,
+    pub path: String,
+    pub size: u64,
+    pub kind: String,
+}
+
+pub type RecentReceivedList = Arc<Mutex<VecDeque<RecentReceivedItem>>>;
+
 pub struct SmartShareDbusService {
     pub node: SmartShareNode,
     pub quickshare: Option<QuickShareDiscovery>,
     pub forwards: ForwardMap,
     pub prefer_usb: Arc<AtomicBool>,
+    pub recent_received: RecentReceivedList,
 }
 
 #[interface(name = "org.smartshare.Daemon1")]
@@ -195,6 +207,12 @@ impl SmartShareDbusService {
     ) -> fdo::Result<String> {
         self.launch_remote_app_ex(device_id, package_name, width, height, 4, 30, 60, 0, true, false)
             .await
+    }
+
+    async fn get_recent_received(&self) -> fdo::Result<String> {
+        let items: Vec<RecentReceivedItem> =
+            self.recent_received.lock().unwrap().iter().cloned().collect();
+        serde_json::to_string(&items).map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 
     async fn get_prefer_usb(&self) -> fdo::Result<bool> {

@@ -9,7 +9,7 @@ use tokio::io::{copy_bidirectional_with_sizes, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 pub type ForwardMap = Arc<Mutex<HashMap<u16, JoinHandle<()>>>>;
 
@@ -63,7 +63,13 @@ pub async fn start_socket_forwarder(
                     tokio::spawn(async move {
                         let mut joined = tokio::io::join(&mut q_recv, &mut q_send);
                         if let Err(e) = copy_bidirectional_with_sizes(&mut tcp, &mut joined, 65536, 65536).await {
-                            warn!(socket = %sock_c, seq = seq, "SocketTunnel pump ended: {e}");
+                            if e.kind() == std::io::ErrorKind::BrokenPipe
+                                || e.kind() == std::io::ErrorKind::ConnectionReset
+                            {
+                                debug!(socket = %sock_c, seq = seq, "SocketTunnel closed: {e}");
+                            } else {
+                                warn!(socket = %sock_c, seq = seq, "SocketTunnel pump ended: {e}");
+                            }
                         }
                         let _ = tcp.shutdown().await;
                     });

@@ -11,7 +11,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
 APP_ID = "org.smartshare.Desktop"
 DBUS_NAME = "org.smartshare.Daemon1"
@@ -372,6 +372,14 @@ class SmartShareWindow(Adw.ApplicationWindow):
         )
         page.add(self.paired_group)
         self.paired_rows = []
+
+        self.recent_group = Adw.PreferencesGroup(
+            title="Received from Phone",
+            description="Drag any received picture or file straight out into Chrome, Discord, or Files",
+        )
+        page.add(self.recent_group)
+        self.recent_rows = []
+        self._recent_sig = None
 
         pair_group = Adw.PreferencesGroup(title="Pair New Device")
         page.add(pair_group)
@@ -784,6 +792,83 @@ class SmartShareWindow(Adw.ApplicationWindow):
         self.run_async(restart, lambda _r: (self.toast("Daemon restarted"), self.refresh_all()))
 
     # ------------------------------------------------------------------ Refresh Loop
+    def start_recent_poll(self):
+        GLib.timeout_add_seconds(3, self._poll_recent_tick)
+
+    def _poll_recent_tick(self):
+        def fetch_recent():
+            try:
+                return json.loads(self.client.call("GetRecentReceived") or "[]")
+            except Exception:
+                return None
+
+        def apply_recent(items):
+            if items is not None:
+                self._render_recent_items(items)
+
+        self.run_async(fetch_recent, apply_recent, lambda _e: None)
+        return True
+
+    def _render_recent_items(self, items):
+        sig = tuple((i.get("path"), i.get("size")) for i in items)
+        if sig == self._recent_sig and self.recent_rows:
+            return
+        self._recent_sig = sig
+
+        for row in self.recent_rows:
+            self.recent_group.remove(row)
+        self.recent_rows.clear()
+
+        if not items:
+            row = Adw.ActionRow(
+                title="Nothing received from phone yet",
+                subtitle="Drop on phone's → PC edge bar, Share → SmartShare, or Copy Image/File",
+            )
+            self.recent_group.add(row)
+            self.recent_rows.append(row)
+            return
+
+        for item in items:
+            path = item.get("path", "")
+            label = item.get("label") or os.path.basename(path)
+            size = int(item.get("size", 0))
+            if not path or not os.path.exists(path):
+                continue
+            kb = max(1, size // 1024)
+            row = Adw.ActionRow(
+                title=esc(label),
+                subtitle=esc(f"{kb} KB • Drag row to another window"),
+            )
+
+            ext = os.path.splitext(path)[1].lower()
+            if ext in (".png", ".jpg", ".jpeg", ".webp"):
+                try:
+                    tex = Gdk.Texture.new_from_filename(path)
+                    pic = Gtk.Picture.new_for_paintable(tex)
+                    pic.set_size_request(36, 36)
+                    pic.set_content_fit(Gtk.ContentFit.COVER)
+                    row.add_prefix(pic)
+                except Exception:
+                    pass
+
+            drag = Gtk.DragSource(actions=Gdk.DragAction.COPY)
+            gfile = Gio.File.new_for_path(path)
+            fl = Gdk.FileList.new_from_array([gfile])
+            val = GObject.Value(Gdk.FileList, fl)
+            drag.set_content(Gdk.ContentProvider.new_for_value(val))
+            row.add_controller(drag)
+
+            drag_lbl = Gtk.Label(label="⠿ Drag", valign=Gtk.Align.CENTER)
+            drag_lbl.add_css_class("dim-label")
+            row.add_suffix(drag_lbl)
+
+            open_btn = Gtk.Button(icon_name="folder-open-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Open")
+            open_btn.connect("clicked", lambda _b, p=path: subprocess.Popen(["xdg-open", p]))
+            row.add_suffix(open_btn)
+
+            self.recent_group.add(row)
+            self.recent_rows.append(row)
+
     def refresh_all(self):
         def fetch():
             status = json.loads(self.client.call("GetStatus") or "{}")
@@ -792,13 +877,17 @@ class SmartShareWindow(Adw.ApplicationWindow):
             qs = json.loads(self.client.call("ListQuicksharePeers") or "[]")
             rx_dir = self.client.call("GetReceiveDir") or ""
             try:
+                recent = json.loads(self.client.call("GetRecentReceived") or "[]")
+            except Exception:
+                recent = []
+            try:
                 prefer_usb = self.client.call("GetPreferUsb")
             except Exception:
                 prefer_usb = None
-            return status, paired, nearby, qs, rx_dir, prefer_usb
+            return status, paired, nearby, qs, rx_dir, recent, prefer_usb
 
         def apply(data):
-            status, paired, nearby, qs, rx_dir, prefer_usb = data
+            status, paired, nearby, qs, rx_dir, recent, prefer_usb = data
             self.daemon_banner.set_revealed(False)
             if prefer_usb is not None:
                 self.prefer_usb_row.set_active(bool(prefer_usb))
@@ -815,6 +904,7 @@ class SmartShareWindow(Adw.ApplicationWindow):
                     self.load_remote_apps()
 
             self._render_paired_devices(paired)
+            self._render_recent_items(recent)
             self._render_nearby_peers(nearby, qs)
 
             self.rx_row.set_subtitle(esc(rx_dir or status.get("receive_dir", "")))
@@ -833,6 +923,7 @@ class SmartShareApp(Adw.Application):
         win = self.props.active_window
         if not win:
             win = SmartShareWindow(self)
+            win.start_recent_poll()
         win.present()
 
 

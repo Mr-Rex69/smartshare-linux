@@ -1,16 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use clap::Parser;
-use smartshare_core::{NodeConfig, NodeEvent, QuickShareDiscovery, SmartShareNode};
+use smartshare_core::{ClipboardContent, NodeConfig, NodeEvent, QuickShareDiscovery, SmartShareNode};
 use smartshare_linux::clipboard_wayland::{apply_remote_clipboard, spawn_wayland_clipboard_watcher};
 use smartshare_linux::continuity::{
     handle_handoff_url, handle_media_control, handle_notification, handle_ring,
 };
-use smartshare_linux::dbus_api::SmartShareDbusService;
+use smartshare_linux::dbus_api::{RecentReceivedItem, RecentReceivedList, SmartShareDbusService};
 use smartshare_linux::notify::{notify_file_received, notify_simple};
 use smartshare_linux::{DBUS_NAME, DBUS_PATH};
 use tracing::{error, info, warn};
@@ -72,11 +72,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let recent_received: RecentReceivedList = Arc::new(Mutex::new(VecDeque::with_capacity(12)));
     let dbus_service = SmartShareDbusService {
         node: node.clone(),
         quickshare,
         forwards: Arc::new(Mutex::new(HashMap::new())),
         prefer_usb: Arc::new(AtomicBool::new(true)),
+        recent_received: recent_received.clone(),
     };
     let _dbus_conn = connection::Builder::session()?
         .name(DBUS_NAME)?
@@ -89,7 +91,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut events = node.subscribe();
     let node_ev = node.clone();
+    let recent_ev = recent_received.clone();
     tokio::spawn(async move {
+        let push_recent = |item: RecentReceivedItem| {
+            let mut q = recent_ev.lock().unwrap();
+            q.retain(|x| x.path != item.path);
+            q.push_front(item);
+            while q.len() > 12 {
+                q.pop_back();
+            }
+        };
         loop {
             match events.recv().await {
                 Ok(NodeEvent::Paired { device, sas_code }) => {
@@ -128,6 +139,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }) => {
                     info!(from = %from_name, "Applying incoming clipboard update");
                     apply_remote_clipboard(&payload).await;
+                    if matches!(payload.content, ClipboardContent::Image { .. }) {
+                        if let Some(bytes) = payload.decoded_image_bytes() {
+                            let clip_dir = std::env::temp_dir().join("smartshare-clip");
+                            let _ = std::fs::create_dir_all(&clip_dir);
+                            let clip_path = clip_dir.join("phone-clipboard.png");
+                            if std::fs::write(&clip_path, &bytes).is_ok() {
+                                push_recent(RecentReceivedItem {
+                                    label: format!("Clipboard image from {from_name}"),
+                                    path: clip_path.to_string_lossy().to_string(),
+                                    size: bytes.len() as u64,
+                                    kind: "image".into(),
+                                });
+                            }
+                        }
+                    }
                 }
                 Ok(NodeEvent::FileReceived {
                     relative_path,
@@ -136,6 +162,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ..
                 }) => {
                     info!(path = %saved_path.display(), "File received");
+                    push_recent(RecentReceivedItem {
+                        label: relative_path.clone(),
+                        path: saved_path.to_string_lossy().to_string(),
+                        size,
+                        kind: "file".into(),
+                    });
                     notify_file_received(relative_path, saved_path, size);
                 }
                 Ok(NodeEvent::HandoffUrlReceived {
