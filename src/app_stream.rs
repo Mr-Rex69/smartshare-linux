@@ -12,6 +12,19 @@ use tracing::{info, warn};
 
 pub type ForwardMap = Arc<Mutex<HashMap<u16, JoinHandle<()>>>>;
 
+#[derive(Debug, Clone)]
+pub struct StreamLaunchConfig {
+    pub package_name: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub bitrate_mbps: u32,
+    pub max_fps: u32,
+    pub audio_buffer_ms: u32,
+    pub video_buffer_ms: u32,
+    pub no_decorations: bool,
+    pub desktop_mode: bool,
+}
+
 /// Starts a local TCP listener on `127.0.0.1:<port>` that forwards each accepted connection
 /// over a dedicated encrypted SmartShare QUIC `SocketTunnel` to `localabstract:<socket_name>` on Android.
 pub async fn start_socket_forwarder(
@@ -36,6 +49,7 @@ pub async fn start_socket_forwarder(
             let Ok((mut tcp, _)) = listener.accept().await else {
                 break;
             };
+            let _ = tcp.set_nodelay(true);
             let node_c = node.clone();
             let dev_c = device_id.clone();
             let sock_c = socket_name.clone();
@@ -81,17 +95,16 @@ fn find_scrcpy_paths() -> Option<(PathBuf, PathBuf, PathBuf)> {
 }
 
 /// Launches an interactive Chromebook-style Android App window (or full-screen mirror).
-/// Uses official `scrcpy` v5.2 via `smartshare-adb-shim` over QUIC when installed (full mouse,
-/// touch, scroll, keyboard, flex-display resizing, and PipeWire audio), falling back to raw `mpv`/`ffplay`.
+/// Tuned for smooth Wi-Fi streaming with configurable bitrate, FPS, audio/video jitter buffers,
+/// clean borderless single-app mode (`--no-vd-system-decorations`), and drag-and-drop push.
 pub async fn launch_app_stream_viewer(
     node: SmartShareNode,
     device_id: String,
-    package_name: Option<String>,
-    width: u32,
-    height: u32,
+    cfg: StreamLaunchConfig,
 ) -> Result<(String, SocketAddr), String> {
     if let Some((scrcpy_bin, scrcpy_srv, shim)) = find_scrcpy_paths() {
-        let title = package_name
+        let title = cfg
+            .package_name
             .as_deref()
             .map(|p| format!("SmartShare — {p}"))
             .unwrap_or_else(|| "SmartShare — Phone Screen".to_string());
@@ -107,18 +120,29 @@ pub async fn launch_app_stream_viewer(
                 "--no-cleanup",
                 "--no-power-on",
                 "--port=27183:27283",
+                &format!("--video-bit-rate={}M", cfg.bitrate_mbps.max(1)),
+                &format!("--max-fps={}", cfg.max_fps.max(15)),
+                "--audio-bit-rate=64K",
+                &format!("--audio-buffer={}", cfg.audio_buffer_ms),
+                &format!("--video-buffer={}", cfg.video_buffer_ms),
                 &format!("--window-title={title}"),
             ]);
 
-        if let Some(pkg) = &package_name {
+        if let Some(pkg) = &cfg.package_name {
             cmd.args([
-                &format!("--new-display={width}x{height}/240"),
+                &format!("--new-display={}x{}/240", cfg.width, cfg.height),
                 "--flex-display",
                 "--no-vd-destroy-content",
                 &format!("--start-app={pkg}"),
             ]);
+            if cfg.no_decorations {
+                cmd.arg("--no-vd-system-decorations");
+            }
+            if cfg.desktop_mode {
+                cmd.arg("--vd-desktop-mode");
+            }
         } else {
-            let max_dim = width.max(height);
+            let max_dim = cfg.width.max(cfg.height);
             cmd.arg(format!("--max-size={max_dim}"));
         }
 
@@ -129,7 +153,13 @@ pub async fn launch_app_stream_viewer(
         tokio::spawn(async move {
             let _ = child.wait().await;
         });
-        info!(device_id = %device_id, pid = pid, "Interactive scrcpy-over-QUIC session spawned");
+        info!(
+            device_id = %device_id,
+            pid = pid,
+            bitrate_mbps = cfg.bitrate_mbps,
+            max_fps = cfg.max_fps,
+            "Interactive scrcpy-over-QUIC session spawned"
+        );
         return Ok((format!("scrcpy-pid-{pid}"), "127.0.0.1:27183".parse().unwrap()));
     }
 
@@ -137,9 +167,9 @@ pub async fn launch_app_stream_viewer(
     let (session_id, mut quic_send, mut quic_recv) = node
         .open_app_stream(
             &device_id,
-            package_name.clone(),
-            width,
-            height,
+            cfg.package_name.clone(),
+            cfg.width,
+            cfg.height,
             240,
             false,
             AppStreamRole::Video,
@@ -152,7 +182,8 @@ pub async fn launch_app_stream_viewer(
         .map_err(|e| e.to_string())?;
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
 
-    let title = package_name
+    let title = cfg
+        .package_name
         .as_deref()
         .map(|p| format!("SmartShare — {p}"))
         .unwrap_or_else(|| "SmartShare — Phone Screen".to_string());
