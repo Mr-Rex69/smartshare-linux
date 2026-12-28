@@ -29,6 +29,7 @@ pub async fn start_socket_forwarder(
         .await
         .map_err(|e| format!("bind 127.0.0.1:{local_port} failed: {e}"))?;
     let bound_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    info!(port = bound_port, socket = %socket_name, "Socket forwarder listening");
 
     let handle = tokio::spawn(async move {
         loop {
@@ -54,7 +55,6 @@ pub async fn start_socket_forwarder(
     });
 
     forwards.lock().unwrap().insert(bound_port, handle);
-    info!(port = bound_port, socket = %socket_name, "Socket forwarder listening");
     Ok(bound_port)
 }
 
