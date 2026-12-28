@@ -78,18 +78,44 @@ enum Cmd {
     Launch {
         device_id: String,
         package_name: String,
-        #[arg(long, default_value_t = 1280)]
-        width: u32,
         #[arg(long, default_value_t = 720)]
+        width: u32,
+        #[arg(long, default_value_t = 1280)]
         height: u32,
+        /// Video bitrate in Mbps (lower helps 2.4 GHz Wi-Fi stability)
+        #[arg(long, default_value_t = 4)]
+        bitrate: u32,
+        /// Maximum capture frame rate
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Audio jitter buffer in ms
+        #[arg(long, default_value_t = 120)]
+        audio_buffer: u32,
+        /// Video jitter buffer in ms
+        #[arg(long, default_value_t = 50)]
+        video_buffer: u32,
+        /// Keep Samsung/Android virtual display system bar instead of pure single-app window
+        #[arg(long)]
+        decorations: bool,
+        /// Request Android 17 desktop mode on the virtual display
+        #[arg(long)]
+        desktop_mode: bool,
     },
     /// Stream the full phone screen into a desktop window
     Mirror {
         device_id: String,
-        #[arg(long, default_value_t = 1080)]
+        #[arg(long, default_value_t = 720)]
         width: u32,
-        #[arg(long, default_value_t = 2400)]
+        #[arg(long, default_value_t = 1600)]
         height: u32,
+        #[arg(long, default_value_t = 4)]
+        bitrate: u32,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        #[arg(long, default_value_t = 120)]
+        audio_buffer: u32,
+        #[arg(long, default_value_t = 50)]
+        video_buffer: u32,
     },
     /// Forward a local TCP port over QUIC to a phone localabstract socket (used by smartshare-adb-shim)
     ForwardSocket {
@@ -217,9 +243,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             package_name,
             width,
             height,
+            bitrate,
+            fps,
+            audio_buffer,
+            video_buffer,
+            decorations,
+            desktop_mode,
         } => {
             let s: String = proxy
-                .call("LaunchRemoteApp", &(device_id, package_name, width, height))
+                .call(
+                    "LaunchRemoteAppEx",
+                    &(
+                        device_id,
+                        package_name,
+                        width,
+                        height,
+                        bitrate,
+                        fps,
+                        audio_buffer,
+                        video_buffer,
+                        !decorations,
+                        desktop_mode,
+                    ),
+                )
                 .await?;
             println!("{s}");
         }
@@ -227,11 +273,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             device_id,
             width,
             height,
+            bitrate,
+            fps,
+            audio_buffer,
+            video_buffer,
         } => {
             let s: String = proxy
                 .call(
-                    "LaunchRemoteApp",
-                    &(device_id, String::new(), width, height),
+                    "LaunchRemoteAppEx",
+                    &(
+                        device_id,
+                        String::new(),
+                        width,
+                        height,
+                        bitrate,
+                        fps,
+                        audio_buffer,
+                        video_buffer,
+                        false,
+                        false,
+                    ),
                 )
                 .await?;
             println!("{s}");
