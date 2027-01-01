@@ -74,6 +74,33 @@ enum Cmd {
     },
     /// List installed launchable apps on a paired Android device
     Apps { device_id: String },
+    /// List recent/active tasks on a paired Android device (requires Shizuku)
+    Recents { device_id: String },
+    /// Open/focus a recent app onto the active streamed virtual display (or phone screen)
+    FocusApp {
+        device_id: String,
+        package_name: String,
+        #[arg(long, default_value_t = 0)]
+        display_id: u32,
+    },
+    /// Toggle lightweight mouse/keyboard-only phone control (no video or audio)
+    CrossControl {
+        #[arg(value_parser = ["start", "stop", "status"])]
+        mode: String,
+        #[arg(default_value = "")]
+        device_id: String,
+    },
+    /// Control or inspect phone calls (answer, decline, end, mute, dial, status)
+    Call {
+        #[arg(value_parser = ["answer", "decline", "end", "mute", "dial", "status"])]
+        action: String,
+        #[arg(default_value = "")]
+        device_id: String,
+        #[arg(default_value = "")]
+        number: String,
+    },
+    /// Check Bluetooth HFP call audio status for a paired phone
+    BtCallStatus { device_id: String },
     /// Stream an individual Android app in a desktop window (Chromebook-style)
     Launch {
         device_id: String,
@@ -236,6 +263,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::Apps { device_id } => {
             let s: String = proxy.call("ListRemoteApps", &(device_id,)).await?;
+            println!("{s}");
+        }
+        Cmd::Recents { device_id } => {
+            let s: String = proxy.call("ListRecentApps", &(device_id,)).await?;
+            println!("{s}");
+        }
+        Cmd::FocusApp {
+            device_id,
+            package_name,
+            display_id,
+        } => {
+            let _: () = proxy
+                .call("FocusRecentApp", &(device_id, package_name, display_id))
+                .await?;
+            println!("focused=true");
+        }
+        Cmd::CrossControl { mode, device_id } => match mode.as_str() {
+            "start" => {
+                let s: String = proxy.call("StartCrossControl", &(device_id,)).await?;
+                println!("{s}");
+            }
+            "stop" => {
+                let ok: bool = proxy.call("StopCrossControl", &()).await?;
+                println!("stopped={ok}");
+            }
+            _ => {
+                let s: String = proxy.call("GetCrossControlStatus", &()).await?;
+                println!("{s}");
+            }
+        },
+        Cmd::Call {
+            action,
+            device_id,
+            number,
+        } => {
+            if action == "status" {
+                let s: String = proxy.call("GetCallState", &()).await?;
+                println!("{s}");
+            } else {
+                let _: () = proxy
+                    .call("SendCallAction", &(device_id, action, number))
+                    .await?;
+                println!("call_action_sent=true");
+            }
+        }
+        Cmd::BtCallStatus { device_id } => {
+            let s: String = proxy
+                .call("GetBluetoothCallAudioStatus", &(device_id,))
+                .await?;
             println!("{s}");
         }
         Cmd::Launch {

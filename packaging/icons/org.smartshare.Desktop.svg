@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="pulse" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bg)"/>
+  <rect x="9.5" y="9.5" width="109" height="109" rx="26.5" fill="none" stroke="#334155" stroke-width="2" stroke-opacity="0.7"/>
+  <!-- Laptop / Linux node (bottom-left) -->
+  <rect x="26" y="54" width="46" height="32" rx="6" fill="none" stroke="#E2E8F0" stroke-width="5.5"/>
+  <path d="M20 94h58" stroke="#E2E8F0" stroke-width="5.5" stroke-linecap="round"/>
+  <!-- Phone / Android node (top-right) -->
+  <rect x="66" y="28" width="34" height="58" rx="8" fill="#0F172A" stroke="url(#accent)" stroke-width="5.5"/>
+  <circle cx="83" cy="76" r="2.6" fill="#38BDF8"/>
+  <!-- Bidirectional transfer pulse -->
+  <path d="M48 64 L78 44" stroke="url(#pulse)" stroke-width="6" stroke-linecap="round"/>
+  <path d="M68 42 L79 43.5 L74.5 54" fill="none" stroke="#10B981" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M58 66 L47 64.5 L51.5 54" fill="none" stroke="#38BDF8" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

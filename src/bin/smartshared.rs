@@ -1,23 +1,30 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use smartshare_core::{
-    ClipboardContent, NodeConfig, NodeEvent, NotificationActionKind, QuickShareDiscovery,
-    SmartShareNode,
+    CallState, ClipboardContent, NodeConfig, NodeEvent, NotificationActionKind,
+    QuickShareDiscovery, SmartShareNode, TransferDirection,
 };
 use smartshare_linux::clipboard_wayland::{
     apply_remote_clipboard, copy_received_file_to_clipboard, spawn_wayland_clipboard_watcher,
 };
 use smartshare_linux::continuity::{
-    handle_handoff_url, handle_media_control, handle_notification, handle_ring,
+    handle_handoff_url, handle_media_control, handle_notification, handle_ring, ActiveCallSnapshot,
+    CallAudioBridge,
 };
-use smartshare_linux::dbus_api::{RecentReceivedItem, RecentReceivedList, SmartShareDbusService};
+use smartshare_linux::dbus_api::{
+    record_peer_live, ActiveCallStore, BatterySnapshot, BatteryStore, PeerLiveMap, PeerProbeCache,
+    PendingApprovals, PendingApprovalsStore, PendingPairEntry, PendingTransferEntry,
+    RecentReceivedItem, RecentReceivedList, SmartShareDbusService,
+};
 use smartshare_linux::notify::{notify_file_received, notify_simple, NotificationBridge};
 use smartshare_linux::{DBUS_NAME, DBUS_PATH};
+use tokio::sync::Notify;
 use tracing::{error, info, warn};
 use zbus::connection;
 
@@ -71,6 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.receive_dir = Some(dir);
     }
 
+    let config_dir = cfg.config_dir.clone();
     let node = SmartShareNode::start(cfg).await?;
     let quickshare = if !args.no_mdns {
         QuickShareDiscovery::start().ok()
@@ -78,19 +86,74 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let recent_received: RecentReceivedList = Arc::new(Mutex::new(VecDeque::with_capacity(12)));
+    let call_state: ActiveCallStore = Arc::new(Mutex::new(None));
+    let pending_approvals: PendingApprovalsStore =
+        Arc::new(Mutex::new(PendingApprovals::default()));
+    let battery_by_device: BatteryStore = Arc::new(Mutex::new(HashMap::new()));
+    let last_live_at: PeerLiveMap = Arc::new(Mutex::new(HashMap::new()));
+    let last_probe: PeerProbeCache = Arc::new(Mutex::new(HashMap::new()));
+    let last_unreach_warn: PeerLiveMap = Arc::new(Mutex::new(HashMap::new()));
+    let call_audio = CallAudioBridge::with_config_dir(&config_dir);
+    let active_cross_control = Arc::new(Mutex::new(None));
+    let cc_exit_notify = Arc::new(Notify::new());
     let dbus_service = SmartShareDbusService {
         node: node.clone(),
         quickshare,
         forwards: Arc::new(Mutex::new(HashMap::new())),
+        active_wifi: Arc::new(Mutex::new(HashMap::new())),
+        active_cross_control: active_cross_control.clone(),
+        cc_exit_notify: cc_exit_notify.clone(),
+        call_state: call_state.clone(),
+        call_audio: call_audio.clone(),
+        pending_approvals: pending_approvals.clone(),
+        battery_by_device: battery_by_device.clone(),
+        last_live_at: last_live_at.clone(),
+        last_probe: last_probe.clone(),
+        last_unreach_warn,
         prefer_usb: Arc::new(AtomicBool::new(true)),
+        display_dpi: Arc::new(AtomicU32::new(160)),
+        flex_display: Arc::new(AtomicBool::new(true)),
         recent_received: recent_received.clone(),
     };
-    let _dbus_conn = connection::Builder::session()?
+    let dbus_conn = connection::Builder::session()?
         .name(DBUS_NAME)?
         .serve_at(DBUS_PATH, dbus_service)?
         .build()
         .await?;
     info!(name = DBUS_NAME, path = DBUS_PATH, "D-Bus service active");
+
+    // Emit CrossControlChanged when a spawned cross-control window exits on its own.
+    {
+        let conn_cc = dbus_conn.clone();
+        let cc_ref = active_cross_control.clone();
+        let cc_notify = cc_exit_notify.clone();
+        tokio::spawn(async move {
+            loop {
+                cc_notify.notified().await;
+                let payload = match cc_ref.lock().unwrap().as_ref() {
+                    Some((dev_id, pid, port)) => serde_json::json!({
+                        "active": true,
+                        "device_id": dev_id,
+                        "pid": pid,
+                        "transport": if port.is_some() { "wifi" } else { "usb" }
+                    })
+                    .to_string(),
+                    None => r#"{"active":false}"#.to_string(),
+                };
+                if let Ok(iface_ref) = conn_cc
+                    .object_server()
+                    .interface::<_, SmartShareDbusService>(DBUS_PATH)
+                    .await
+                {
+                    let _ = SmartShareDbusService::cross_control_changed(
+                        iface_ref.signal_emitter(),
+                        &payload,
+                    )
+                    .await;
+                }
+            }
+        });
+    }
 
     spawn_wayland_clipboard_watcher(node.clone());
     let notif_bridge = NotificationBridge::new();
@@ -99,8 +162,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut events = node.subscribe();
     let node_ev = node.clone();
     let recent_ev = recent_received.clone();
+    let call_ev = call_state.clone();
+    let call_audio_ev = call_audio.clone();
+    let approvals_ev = pending_approvals.clone();
+    let battery_ev = battery_by_device.clone();
+    let live_ev = last_live_at.clone();
+    let probe_ev = last_probe.clone();
     let bridge_ev = notif_bridge.clone();
+    let conn_ev = dbus_conn.clone();
     tokio::spawn(async move {
+        let emit_iface = || {
+            let conn = conn_ev.clone();
+            async move {
+                conn.object_server()
+                    .interface::<_, SmartShareDbusService>(DBUS_PATH)
+                    .await
+                    .ok()
+            }
+        };
         let push_recent = |item: RecentReceivedItem| {
             let mut q = recent_ev.lock().unwrap();
             q.retain(|x| x.path != item.path);
@@ -109,9 +188,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 q.pop_back();
             }
         };
+        let mut last_progress: HashMap<(String, usize), Instant> = HashMap::new();
+        let mut last_peer_emit = Instant::now() - Duration::from_secs(10);
+        let emit_devices_if_live_changed =
+            |dev_id: &str| record_peer_live(&live_ev, &probe_ev, dev_id);
         loop {
             match events.recv().await {
+                Ok(NodeEvent::PeerDiscovered(_)) => {
+                    let now = Instant::now();
+                    if now.duration_since(last_peer_emit) >= Duration::from_secs(2) {
+                        last_peer_emit = now;
+                        if let Some(iface) = emit_iface().await {
+                            let _ =
+                                SmartShareDbusService::devices_changed(iface.signal_emitter())
+                                    .await;
+                        }
+                    }
+                }
                 Ok(NodeEvent::Paired { device, sas_code }) => {
+                    let _ = record_peer_live(&live_ev, &probe_ev, &device.device_id);
+                    {
+                        let mut guard = approvals_ev.lock().unwrap();
+                        guard.pairs.retain(|p| p.device_id != device.device_id);
+                    }
+                    if let Some(iface) = emit_iface().await {
+                        let _ =
+                            SmartShareDbusService::pending_approvals_changed(iface.signal_emitter())
+                                .await;
+                        let _ =
+                            SmartShareDbusService::devices_changed(iface.signal_emitter()).await;
+                    }
                     notify_simple(
                         "Device paired",
                         &format!("{} ({}) — SAS {sas_code}", device.name, device.os),
@@ -120,31 +226,151 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(NodeEvent::PairingRequested {
                     device, sas_code, ..
                 }) => {
+                    let entry = PendingPairEntry {
+                        device_id: device.device_id.clone(),
+                        name: device.name.clone(),
+                        os: device.os.clone(),
+                        sas_code: sas_code.clone(),
+                    };
+                    {
+                        let mut guard = approvals_ev.lock().unwrap();
+                        guard.pairs.retain(|p| p.device_id != entry.device_id);
+                        guard.pairs.push(entry.clone());
+                    }
+                    if let Some(iface) = emit_iface().await {
+                        if let Ok(json) = serde_json::to_string(&entry) {
+                            let _ = SmartShareDbusService::pairing_requested(
+                                iface.signal_emitter(),
+                                &json,
+                            )
+                            .await;
+                        }
+                        let _ =
+                            SmartShareDbusService::pending_approvals_changed(iface.signal_emitter())
+                                .await;
+                    }
                     notify_simple(
                         "Pairing requested",
                         &format!(
-                            "{} ({}) — SAS {sas_code}. Run: smartshare-cli accept-pair {}",
-                            device.name, device.os, device.device_id
+                            "{} ({}) — SAS {sas_code}. Open SmartShare to approve.",
+                            device.name, device.os
                         ),
                     );
                 }
                 Ok(NodeEvent::TransferOffered {
                     transfer_id,
+                    from_device_id,
                     from_name,
                     file_count,
+                    total_bytes,
                     auto_accepted,
-                    ..
                 }) if !auto_accepted => {
+                    if emit_devices_if_live_changed(&from_device_id) {
+                        if let Some(iface) = emit_iface().await {
+                            let _ =
+                                SmartShareDbusService::devices_changed(iface.signal_emitter())
+                                    .await;
+                        }
+                    }
+                    let entry = PendingTransferEntry {
+                        transfer_id: transfer_id.clone(),
+                        from_device_id,
+                        from_name: from_name.clone(),
+                        file_count,
+                        total_bytes,
+                    };
+                    {
+                        let mut guard = approvals_ev.lock().unwrap();
+                        guard.transfers.retain(|t| t.transfer_id != entry.transfer_id);
+                        guard.transfers.push(entry.clone());
+                    }
+                    if let Some(iface) = emit_iface().await {
+                        if let Ok(json) = serde_json::to_string(&entry) {
+                            let _ = SmartShareDbusService::transfer_offered(
+                                iface.signal_emitter(),
+                                &json,
+                            )
+                            .await;
+                        }
+                        let _ =
+                            SmartShareDbusService::pending_approvals_changed(iface.signal_emitter())
+                                .await;
+                    }
                     notify_simple(
                         "Incoming transfer request",
                         &format!(
-                            "{from_name} wants to send {file_count} file(s). Run: smartshare-cli accept-tx {transfer_id}"
+                            "{from_name} wants to send {file_count} file(s). Open SmartShare to accept."
                         ),
                     );
                 }
-                Ok(NodeEvent::ClipboardReceived {
-                    payload, from_name, ..
+                Ok(NodeEvent::TransferProgress(progress)) => {
+                    let finished = progress.bytes_done >= progress.total_bytes;
+                    let key = (progress.transfer_id.clone(), progress.file_index);
+                    let now = Instant::now();
+                    if !finished {
+                        if let Some(prev) = last_progress.get(&key) {
+                            if now.duration_since(*prev) < Duration::from_millis(100) {
+                                continue;
+                            }
+                        }
+                        last_progress.insert(key, now);
+                    } else {
+                        last_progress.remove(&key);
+                    }
+                    let direction = match progress.direction {
+                        TransferDirection::Send => "send",
+                        TransferDirection::Receive => "receive",
+                    };
+                    let json = serde_json::json!({
+                        "transfer_id": progress.transfer_id,
+                        "file_index": progress.file_index,
+                        "relative_path": progress.relative_path,
+                        "bytes_done": progress.bytes_done,
+                        "total_bytes": progress.total_bytes,
+                        "direction": direction,
+                    })
+                    .to_string();
+                    if let Some(iface) = emit_iface().await {
+                        let _ = SmartShareDbusService::transfer_progress(
+                            iface.signal_emitter(),
+                            &json,
+                        )
+                        .await;
+                    }
+                }
+                Ok(NodeEvent::TransferCompleted {
+                    transfer_id,
+                    file_count,
+                    total_bytes,
                 }) => {
+                    last_progress.retain(|(tid, _), _| tid != &transfer_id);
+                    let json = serde_json::json!({
+                        "transfer_id": transfer_id,
+                        "file_count": file_count,
+                        "total_bytes": total_bytes,
+                    })
+                    .to_string();
+                    if let Some(iface) = emit_iface().await {
+                        let _ = SmartShareDbusService::transfer_completed(
+                            iface.signal_emitter(),
+                            &json,
+                        )
+                        .await;
+                    }
+                }
+                Ok(NodeEvent::ClipboardReceived {
+                    from_device_id,
+                    payload,
+                    from_name,
+                    ..
+                }) => {
+                    if emit_devices_if_live_changed(&from_device_id) {
+                        if let Some(iface) = emit_iface().await {
+                            let _ =
+                                SmartShareDbusService::devices_changed(iface.signal_emitter())
+                                    .await;
+                        }
+                    }
                     info!(from = %from_name, "Applying incoming clipboard update");
                     apply_remote_clipboard(&payload).await;
                     if matches!(payload.content, ClipboardContent::Image { .. }) {
@@ -159,16 +385,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     size: bytes.len() as u64,
                                     kind: "image".into(),
                                 });
+                                if let Some(iface) = emit_iface().await {
+                                    let _ = SmartShareDbusService::recent_received_changed(
+                                        iface.signal_emitter(),
+                                    )
+                                    .await;
+                                }
                             }
                         }
                     }
                 }
                 Ok(NodeEvent::FileReceived {
+                    from_device_id,
                     relative_path,
                     saved_path,
                     size,
                     ..
                 }) => {
+                    if emit_devices_if_live_changed(&from_device_id) {
+                        if let Some(iface) = emit_iface().await {
+                            let _ =
+                                SmartShareDbusService::devices_changed(iface.signal_emitter())
+                                    .await;
+                        }
+                    }
                     info!(path = %saved_path.display(), "File received");
                     let label = saved_path
                         .file_name()
@@ -181,6 +421,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         size,
                         kind: "file".into(),
                     });
+                    if let Some(iface) = emit_iface().await {
+                        let _ = SmartShareDbusService::recent_received_changed(
+                            iface.signal_emitter(),
+                        )
+                        .await;
+                    }
                     let node_clip = node_ev.clone();
                     let path_clip = saved_path.clone();
                     tokio::spawn(async move {
@@ -189,29 +435,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     notify_file_received(relative_path, saved_path, size);
                 }
                 Ok(NodeEvent::HandoffUrlReceived {
+                    from_device_id,
                     from_name,
                     url,
                     title,
                     ..
                 }) => {
+                    if emit_devices_if_live_changed(&from_device_id) {
+                        if let Some(iface) = emit_iface().await {
+                            let _ =
+                                SmartShareDbusService::devices_changed(iface.signal_emitter())
+                                    .await;
+                        }
+                    }
                     handle_handoff_url(from_name, url, title);
                 }
                 Ok(NodeEvent::NotificationReceived {
                     from_device_id,
                     from_name,
                     id,
+                    package_name,
                     app_name,
                     title,
                     body,
                     otp_code,
                     ..
                 }) => {
+                    if emit_devices_if_live_changed(&from_device_id) {
+                        if let Some(iface) = emit_iface().await {
+                            let _ =
+                                SmartShareDbusService::devices_changed(iface.signal_emitter())
+                                    .await;
+                        }
+                    }
                     handle_notification(
                         node_ev.clone(),
                         bridge_ev.clone(),
                         from_device_id,
                         from_name,
                         id,
+                        package_name,
                         app_name,
                         title,
                         body,
@@ -223,15 +486,130 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     id,
                     action: NotificationActionKind::Dismiss,
                 }) => {
+                    if emit_devices_if_live_changed(&from_device_id) {
+                        if let Some(iface) = emit_iface().await {
+                            let _ =
+                                SmartShareDbusService::devices_changed(iface.signal_emitter())
+                                    .await;
+                        }
+                    }
                     bridge_ev.dismiss_from_phone(&from_device_id, &id);
                 }
-                Ok(NodeEvent::MediaControlReceived { action, .. }) => {
+                Ok(NodeEvent::MediaControlReceived {
+                    from_device_id,
+                    action,
+                }) => {
+                    if emit_devices_if_live_changed(&from_device_id) {
+                        if let Some(iface) = emit_iface().await {
+                            let _ =
+                                SmartShareDbusService::devices_changed(iface.signal_emitter())
+                                    .await;
+                        }
+                    }
                     handle_media_control(action);
                 }
                 Ok(NodeEvent::RingRequested {
-                    from_name, active, ..
+                    from_device_id,
+                    from_name,
+                    active,
+                    ..
                 }) => {
+                    if emit_devices_if_live_changed(&from_device_id) {
+                        if let Some(iface) = emit_iface().await {
+                            let _ =
+                                SmartShareDbusService::devices_changed(iface.signal_emitter())
+                                    .await;
+                        }
+                    }
                     handle_ring(&from_name, active);
+                }
+                Ok(NodeEvent::BatteryStatusReceived {
+                    from_device_id,
+                    level,
+                    charging,
+                    timestamp_ms,
+                    ..
+                }) => {
+                    let live_changed = emit_devices_if_live_changed(&from_device_id);
+                    let snap = BatterySnapshot {
+                        device_id: from_device_id.clone(),
+                        level,
+                        charging,
+                        timestamp_ms,
+                        source: "wifi".into(),
+                        stale: false,
+                    };
+                    battery_ev
+                        .lock()
+                        .unwrap()
+                        .insert(from_device_id, snap.clone());
+                    if let Some(iface) = emit_iface().await {
+                        if live_changed {
+                            let _ =
+                                SmartShareDbusService::devices_changed(iface.signal_emitter())
+                                    .await;
+                        }
+                        if let Ok(json) = serde_json::to_string(&snap) {
+                            let _ = SmartShareDbusService::phone_battery_changed(
+                                iface.signal_emitter(),
+                                &json,
+                            )
+                            .await;
+                        }
+                    }
+                }
+                Ok(NodeEvent::CallEventReceived {
+                    from_device_id,
+                    from_name,
+                    state,
+                    caller_name,
+                    caller_number,
+                    timestamp_ms,
+                }) => {
+                    let live_changed = emit_devices_if_live_changed(&from_device_id);
+                    let call_json = if state == CallState::Ended {
+                        call_audio_ev.stop();
+                        *call_ev.lock().unwrap() = None;
+                        "null".to_string()
+                    } else {
+                        let prev_state = call_ev.lock().unwrap().as_ref().map(|c| c.state);
+                        if state == CallState::Ringing && prev_state.is_none() {
+                            call_audio_ev.prepare_for_ringing(from_name.clone());
+                        } else if state == CallState::Active && prev_state != Some(CallState::Active)
+                        {
+                            call_audio_ev.start_for_device(from_name.clone());
+                        }
+                        let snap = ActiveCallSnapshot {
+                            device_id: from_device_id.clone(),
+                            device_name: from_name.clone(),
+                            state,
+                            caller_name: caller_name.clone(),
+                            caller_number: caller_number.clone(),
+                            timestamp_ms,
+                        };
+                        let json = serde_json::to_string(&snap).unwrap_or_else(|_| "null".into());
+                        *call_ev.lock().unwrap() = Some(snap);
+                        json
+                    };
+                    if let Some(iface) = emit_iface().await {
+                        if live_changed {
+                            let _ =
+                                SmartShareDbusService::devices_changed(iface.signal_emitter())
+                                    .await;
+                        }
+                        let _ = SmartShareDbusService::call_state_changed(
+                            iface.signal_emitter(),
+                            &call_json,
+                        )
+                        .await;
+                    }
+                    bridge_ev.notify_call(
+                        from_device_id,
+                        from_name,
+                        state,
+                        caller_name,
+                        caller_number,
+                    );
                 }
                 Ok(NodeEvent::Error(msg)) => {
                     warn!("SmartShare error: {msg}");
@@ -248,6 +626,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("smartshared running — press Ctrl-C to stop");
     tokio::signal::ctrl_c().await?;
     info!("Shutting down smartshared");
+    call_audio.stop_blocking_cleanup();
     node.shutdown();
     if let Err(e) = std::io::Write::flush(&mut std::io::stdout()) {
         error!("stdout flush error: {e}");

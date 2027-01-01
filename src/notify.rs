@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use futures_lite::StreamExt;
-use smartshare_core::{NotificationActionKind, SmartShareNode};
+use smartshare_core::{CallActionKind, CallState, NotificationActionKind, SmartShareNode};
 use tokio::process::Command;
 use tracing::debug;
 use zbus::{zvariant::Value, Connection, Proxy};
@@ -18,6 +18,7 @@ pub struct NotificationBridge {
     by_remote: Arc<Mutex<HashMap<(String, String), u32>>>,
     by_dbus: Arc<Mutex<HashMap<u32, (String, String)>>>,
     ignored_closes: Arc<Mutex<HashSet<u32>>>,
+    active_call_notif: Arc<Mutex<Option<(u32, String)>>>,
 }
 
 impl NotificationBridge {
@@ -27,6 +28,47 @@ impl NotificationBridge {
 
     pub fn spawn_close_listener(&self, node: SmartShareNode) {
         let bridge = self.clone();
+        let node_act = node.clone();
+        let bridge_act = self.clone();
+        tokio::spawn(async move {
+            let Ok(conn) = Connection::session().await else {
+                return;
+            };
+            let Ok(proxy) = Proxy::new(&conn, FDO_NOTIF_DEST, FDO_NOTIF_PATH, FDO_NOTIF_DEST).await
+            else {
+                return;
+            };
+            let Ok(mut stream) = proxy.receive_signal("ActionInvoked").await else {
+                return;
+            };
+            while let Some(msg) = stream.next().await {
+                let Ok((dbus_id, action_key)): Result<(u32, String), _> = msg.body().deserialize()
+                else {
+                    continue;
+                };
+                let dev_id_opt = bridge_act
+                    .active_call_notif
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|(id, dev)| if *id == dbus_id { Some(dev.clone()) } else { None });
+                if let Some(dev_id) = dev_id_opt {
+                    let act = match action_key.as_str() {
+                        "answer" => Some(CallActionKind::Answer),
+                        "decline" => Some(CallActionKind::Decline),
+                        "end" => Some(CallActionKind::End),
+                        "mute" => Some(CallActionKind::Mute),
+                        _ => None,
+                    };
+                    if let Some(action) = act {
+                        let nc = node_act.clone();
+                        tokio::spawn(async move {
+                            let _ = nc.send_call_action(&dev_id, action).await;
+                        });
+                    }
+                }
+            }
+        });
         tokio::spawn(async move {
             let Ok(conn) = Connection::session().await else {
                 return;
@@ -42,6 +84,12 @@ impl NotificationBridge {
                 let Ok((dbus_id, reason)): Result<(u32, u32), _> = msg.body().deserialize() else {
                     continue;
                 };
+                {
+                    let mut call_slot = bridge.active_call_notif.lock().unwrap();
+                    if call_slot.as_ref().is_some_and(|(id, _)| *id == dbus_id) {
+                        *call_slot = None;
+                    }
+                }
                 if bridge.ignored_closes.lock().unwrap().remove(&dbus_id) {
                     continue;
                 }
@@ -70,10 +118,86 @@ impl NotificationBridge {
         });
     }
 
+    pub fn notify_call(
+        &self,
+        device_id: String,
+        from_name: String,
+        state: CallState,
+        caller_name: String,
+        caller_number: String,
+    ) {
+        let bridge = self.clone();
+        tokio::spawn(async move {
+            let Ok(conn) = Connection::session().await else {
+                return;
+            };
+            let Ok(proxy) = Proxy::new(&conn, FDO_NOTIF_DEST, FDO_NOTIF_PATH, FDO_NOTIF_DEST).await
+            else {
+                return;
+            };
+            if state == CallState::Ended {
+                let old_id = bridge.active_call_notif.lock().unwrap().take().map(|(id, _)| id);
+                if let Some(id) = old_id {
+                    let _: Result<(), _> = proxy.call("CloseNotification", &(id,)).await;
+                }
+                return;
+            }
+            let replaces_id = bridge
+                .active_call_notif
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| *id)
+                .unwrap_or(0);
+            let (summary, actions, urgency): (String, Vec<&str>, u8) = match state {
+                CallState::Ringing => (
+                    format!("Incoming call on {from_name}"),
+                    vec!["answer", "Answer", "decline", "Decline"],
+                    2,
+                ),
+                CallState::Active => (
+                    format!("Active call on {from_name}"),
+                    vec!["mute", "Mute", "end", "Hang Up"],
+                    1,
+                ),
+                CallState::Ended => unreachable!(),
+            };
+            let body = if caller_number.is_empty() || caller_number == caller_name {
+                caller_name
+            } else {
+                format!("{caller_name}\n{caller_number}")
+            };
+            let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+            hints.insert("desktop-entry", Value::from("org.smartshare.Desktop"));
+            hints.insert("urgency", Value::from(urgency));
+            let res: Result<u32, _> = proxy
+                .call(
+                    "Notify",
+                    &(
+                        "SmartShare",
+                        replaces_id,
+                        "call-start",
+                        summary.as_str(),
+                        body.as_str(),
+                        actions,
+                        hints,
+                        if state == CallState::Ringing { 0i32 } else { -1i32 },
+                    ),
+                )
+                .await;
+            if let Ok(new_id) = res {
+                *bridge.active_call_notif.lock().unwrap() = Some((new_id, device_id));
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn notify_phone(
         &self,
         device_id: String,
         remote_key: String,
+        app_name: String,
+        app_icon: Option<String>,
         summary: String,
         body: String,
     ) {
@@ -96,14 +220,28 @@ impl NotificationBridge {
             };
             let actions: Vec<&str> = Vec::new();
             let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
-            hints.insert("desktop-entry", Value::from("org.smartshare.Desktop"));
+            let has_custom_icon = app_icon.as_deref().is_some_and(|s| !s.is_empty());
+            let icon_ref = app_icon
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("org.smartshare.Desktop");
+            let display_app = if !app_name.trim().is_empty() {
+                app_name.as_str()
+            } else {
+                "SmartShare"
+            };
+            // Only attach SmartShare's desktop-entry when falling back to SmartShare's icon,
+            // so Pond groups notifications from different phone apps by their own icon & app_name.
+            if !has_custom_icon {
+                hints.insert("desktop-entry", Value::from("org.smartshare.Desktop"));
+            }
             let res: Result<u32, _> = proxy
                 .call(
                     "Notify",
                     &(
-                        "SmartShare",
+                        display_app,
                         replaces_id,
-                        "network-wireless",
+                        icon_ref,
                         summary.as_str(),
                         body.as_str(),
                         actions,
@@ -157,6 +295,7 @@ pub fn notify_simple(summary: &str, body: &str) {
     tokio::spawn(async move {
         let _ = Command::new("notify-send")
             .arg("--app-name=SmartShare")
+            .arg("--icon=org.smartshare.Desktop")
             .arg(&summary)
             .arg(&body)
             .output()
@@ -210,6 +349,7 @@ pub fn notify_file_received(relative_path: String, saved_path: PathBuf, size: u6
         let body = format!("{relative_path} ({size_label})");
         let output = Command::new("notify-send")
             .arg("--app-name=SmartShare")
+            .arg("--icon=org.smartshare.Desktop")
             .arg("--action=open=Open")
             .arg("--action=folder=Show in Folder")
             .arg("--action=copy=Copy Path")

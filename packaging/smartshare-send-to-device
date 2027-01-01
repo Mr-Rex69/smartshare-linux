@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Send selected files/folders to a paired SmartShare device (used by GNOME Files & CLI)."""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import unquote, urlparse
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+
+DBUS_NAME = "org.smartshare.Daemon1"
+DBUS_PATH = "/org/smartshare/Daemon1"
+DBUS_IFACE = "org.smartshare.Daemon1"
+
+
+class DesktopNotifier:
+    """Posts and updates desktop notifications in place via org.freedesktop.Notifications."""
+
+    def __init__(self):
+        self._id = 0
+        try:
+            self._proxy = Gio.DBusProxy.new_for_bus_sync(
+                Gio.BusType.SESSION,
+                Gio.DBusProxyFlags.NONE,
+                None,
+                "org.freedesktop.Notifications",
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                None,
+            )
+        except Exception:
+            self._proxy = None
+
+    def show(self, summary: str, body: str, timeout_ms: int = 5000):
+        if self._proxy is None:
+            return
+        try:
+            hints = {"desktop-entry": GLib.Variant("s", "org.smartshare.Desktop")}
+            res = self._proxy.call_sync(
+                "Notify",
+                GLib.Variant(
+                    "(susssasa{sv}i)",
+                    (
+                        "SmartShare",
+                        self._id,
+                        "org.smartshare.Desktop",
+                        summary,
+                        body,
+                        [],
+                        hints,
+                        timeout_ms,
+                    ),
+                ),
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+            self._id = res.unpack()[0]
+        except Exception:
+            pass
+
+
+def collect_paths(cli_paths):
+    out = []
+    if cli_paths:
+        for p in cli_paths:
+            if p.startswith("file://"):
+                p = unquote(urlparse(p).path)
+            abs_p = os.path.abspath(p)
+            if os.path.exists(abs_p) and abs_p not in out:
+                out.append(abs_p)
+        return out
+
+    raw_paths = os.environ.get("NAUTILUS_SCRIPT_SELECTED_FILE_PATHS", "")
+    for line in raw_paths.splitlines():
+        p = line.strip()
+        if p and os.path.exists(p) and p not in out:
+            out.append(os.path.abspath(p))
+    if out:
+        return out
+
+    raw_uris = os.environ.get("NAUTILUS_SCRIPT_SELECTED_URIS", "")
+    for line in raw_uris.splitlines():
+        u = line.strip()
+        if u.startswith("file://"):
+            p = unquote(urlparse(u).path)
+            if p and os.path.exists(p) and p not in out:
+                out.append(os.path.abspath(p))
+    return out
+
+
+def connect_daemon():
+    for attempt in range(2):
+        try:
+            proxy = Gio.DBusProxy.new_for_bus_sync(
+                Gio.BusType.SESSION,
+                Gio.DBusProxyFlags.NONE,
+                None,
+                DBUS_NAME,
+                DBUS_PATH,
+                DBUS_IFACE,
+                None,
+            )
+            res = proxy.call_sync(
+                "ListPairedDevices", None, Gio.DBusCallFlags.NONE, 3000, None
+            )
+            devices = json.loads(res.unpack()[0])
+            return proxy, devices
+        except Exception:
+            if attempt == 0:
+                subprocess.run(
+                    ["systemctl", "--user", "start", "smartshared.service"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                time.sleep(1.0)
+            else:
+                raise
+    return None, []
+
+
+def send_to_device(proxy, dev, paths, notifier: DesktopNotifier):
+    dev_id = dev["device_id"]
+    name = dev.get("name") or dev_id
+    noun = f"{len(paths)} item(s)" if len(paths) > 1 else os.path.basename(paths[0])
+    notifier.show(f"Sending to {name}", f"Transferring {noun}...", timeout_ms=0)
+    try:
+        proxy.call_sync(
+            "SendPaths",
+            GLib.Variant("(sas)", (dev_id, paths)),
+            Gio.DBusCallFlags.NONE,
+            600000,
+            None,
+        )
+        notifier.show(f"Sent to {name}", noun, timeout_ms=5000)
+        return 0
+    except Exception as exc:
+        notifier.show(f"Send to {name} failed", str(exc), timeout_ms=7000)
+        return 1
+
+
+class DeviceChooserApp(Adw.Application):
+    def __init__(self, proxy, devices, paths, notifier):
+        super().__init__(
+            application_id="org.smartshare.SendChooser",
+            flags=Gio.ApplicationFlags.NON_UNIQUE,
+        )
+        self.proxy = proxy
+        self.devices = devices
+        self.paths = paths
+        self.notifier = notifier
+        self.selected = None
+
+    def do_activate(self):
+        win = Adw.ApplicationWindow(application=self, title="Send to Device")
+        win.set_default_size(380, 260)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        win.set_content(box)
+
+        header = Adw.HeaderBar()
+        box.append(header)
+
+        content = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=12,
+            margin_top=14,
+            margin_bottom=14,
+            margin_start=14,
+            margin_end=14,
+        )
+        summary = (
+            f"{len(self.paths)} items selected"
+            if len(self.paths) > 1
+            else os.path.basename(self.paths[0])
+        )
+        group = Adw.PreferencesGroup(
+            title="Choose SmartShare Device",
+            description=summary,
+        )
+        for dev in self.devices:
+            name = dev.get("name") or dev["device_id"]
+            sub = f"{dev.get('os', '')} • {dev.get('last_addr') or dev['device_id']}"
+            row = Adw.ActionRow(title=GLib.markup_escape_text(name, -1), subtitle=GLib.markup_escape_text(sub, -1))
+            btn = Gtk.Button(label="Send", valign=Gtk.Align.CENTER)
+            btn.add_css_class("suggested-action")
+            btn.connect("clicked", lambda _b, d=dev: self._pick(win, d))
+            row.add_suffix(btn)
+            row.set_activatable_widget(btn)
+            group.add(row)
+
+        content.append(group)
+        box.append(content)
+        win.present()
+
+    def _pick(self, win, dev):
+        self.selected = dev
+        win.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Send files/folders via SmartShare")
+    parser.add_argument("--device", help="Target paired device ID")
+    parser.add_argument("paths", nargs="*", help="Files or folders to send")
+    args = parser.parse_args()
+
+    paths = collect_paths(args.paths)
+    notifier = DesktopNotifier()
+    if not paths:
+        notifier.show("SmartShare", "No valid local files or folders selected.")
+        return 1
+
+    try:
+        proxy, devices = connect_daemon()
+    except Exception as exc:
+        notifier.show("SmartShare daemon unavailable", str(exc), timeout_ms=7000)
+        return 1
+
+    if not devices:
+        notifier.show(
+            "No paired SmartShare devices",
+            "Opening SmartShare so you can pair your phone first.",
+            timeout_ms=6000,
+        )
+        subprocess.Popen(
+            ["smartshare-gtk"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return 1
+
+    target = None
+    if args.device:
+        target = next((d for d in devices if d.get("device_id") == args.device), None)
+        if target is None:
+            notifier.show("SmartShare", f"Device {args.device} is not paired.")
+            return 1
+    elif len(devices) == 1:
+        target = devices[0]
+    else:
+        app = DeviceChooserApp(proxy, devices, paths, notifier)
+        app.run(None)
+        target = app.selected
+        if target is None:
+            return 0
+
+    return send_to_device(proxy, target, paths, notifier)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
